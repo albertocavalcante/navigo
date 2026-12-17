@@ -64,7 +64,7 @@ type Download struct {
 	// GUIDPath is where the browser wrote the file. It no longer exists after
 	// a successful wait because the file is renamed to Path.
 	GUIDPath string
-	// Path is the final location: the sanitised suggested name inside the
+	// Path is the final location: the sanitized suggested name inside the
 	// download directory, with a numeric suffix if the name was taken.
 	Path string
 	Size int64
@@ -223,7 +223,7 @@ func (b *Browser) EnableDownloads(ctx context.Context, dir string) error {
 // completed or been canceled and was not returned before, including one that
 // finished before the call. A stalled earlier download never blocks a ready
 // later one. It returns only after the browser reports completion and the file
-// is verified, then renames it atomically to a sanitised, collision-free name.
+// is verified, then renames it atomically to a sanitized, collision-free name.
 // ctx bounds the whole wait; IdleTimeout applies only while nothing is ready.
 func (b *Browser) WaitForDownload(ctx context.Context, opts DownloadOptions) (Download, error) {
 	return b.waitForDownload(ctx, "", opts)
@@ -403,9 +403,9 @@ func finalizeDownload(item downloadItem, opts DownloadOptions) (Download, error)
 		GUIDPath: guidPath, Size: info.Size(),
 	}
 	if opts.ComputeSHA256 {
-		sum, err := hashFile(guidPath)
-		if err != nil {
-			return Download{}, fmt.Errorf("finish download %q: hash: %w", item.guid, err)
+		sum, hashErr := hashFile(guidPath)
+		if hashErr != nil {
+			return Download{}, fmt.Errorf("finish download %q: hash: %w", item.guid, hashErr)
 		}
 		result.SHA256 = sum
 	}
@@ -424,10 +424,10 @@ func hashFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	_, readErr := io.Copy(h, f)
+	if err := errors.Join(readErr, f.Close()); err != nil {
 		return "", err
 	}
 
@@ -448,11 +448,11 @@ func moveToUniqueName(src, dir, name string) (string, error) {
 		dest := filepath.Join(dir, candidate)
 		f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			if err := f.Close(); err != nil {
+			if err = f.Close(); err != nil {
 				_ = os.Remove(dest)
 				return "", err
 			}
-			if err := os.Rename(src, dest); err != nil {
+			if err = os.Rename(src, dest); err != nil {
 				_ = os.Remove(dest)
 				return "", err
 			}

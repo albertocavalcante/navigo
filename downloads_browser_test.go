@@ -49,14 +49,14 @@ func TestDownloadWithLocalChrome(t *testing.T) {
 	defer func() { _ = browser.Close() }()
 
 	dir := t.TempDir()
-	if err := browser.EnableDownloads(ctx, dir); err != nil {
+	if err = browser.EnableDownloads(ctx, dir); err != nil {
 		t.Fatalf("EnableDownloads() error = %v", err)
 	}
 	page, err := browser.NewPage(ctx)
 	if err != nil {
 		t.Fatalf("NewPage() error = %v", err)
 	}
-	if _, err := page.Goto(ctx, srv.URL+"/"); err != nil {
+	if _, err = page.Goto(ctx, srv.URL+"/"); err != nil {
 		t.Fatalf("Goto() error = %v", err)
 	}
 	// Poll in-page until the link exists, then click it. (DOM node-id based
@@ -64,9 +64,9 @@ func TestDownloadWithLocalChrome(t *testing.T) {
 	// https://github.com/albertocavalcante/navigo/issues/5.)
 	clicked := false
 	for deadline := time.Now().Add(15 * time.Second); !clicked && time.Now().Before(deadline); {
-		v, err := page.Evaluate(ctx, `(() => { const a = document.getElementById("dl"); if (!a) return false; a.click(); return true; })()`)
-		if err != nil {
-			t.Fatalf("click error = %v", err)
+		v, evalErr := page.Evaluate(ctx, `(() => { const a = document.getElementById("dl"); if (!a) return false; a.click(); return true; })()`)
+		if evalErr != nil {
+			t.Fatalf("click error = %v", evalErr)
 		}
 		clicked, _ = v.(bool)
 		if !clicked {
