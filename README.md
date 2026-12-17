@@ -23,6 +23,21 @@ err := network.SetExtraHTTPHeaders(headers).Do(ctx, session)
 A zero-value dictionary encodes as `{}`. These low-level types can contain
 sensitive headers; the high-level `NetworkEvent` observer continues to omit headers.
 
+## Observer reliability
+
+A slow reader does not block other subscribers. After the observer's event
+channel closes, use `Stats()` and `Err()` to check for incomplete results.
+`RawDropped` counts missed session events of unknown kind. `Dropped` counts
+decoded events that could not fit in the output queue. A delivery means an
+event entered its queue, even if the reader has yet to consume it.
+
+A malformed event ends the observer with `ErrNetworkEventDecode`. Its contents
+stay out of the error. `Rejected` counts the offending event and `Abandoned`
+counts buffered events discarded after it. `Ignored` covers unrelated events.
+Explicit `Close()` reports `context.Canceled` unless a queued decode fails first
+or the observer already finished. Ordinary source closure leaves `Err()` nil.
+These counters only cover the lifetime of this subscription.
+
 ## Downloads
 
 Enable downloads once, trigger one, then wait. The browser writes GUID-named
