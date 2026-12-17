@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 type Event struct {
@@ -24,7 +25,25 @@ type Session struct {
 }
 
 type subscriber struct {
-	ch chan Event
+	ch        chan Event
+	delivered atomic.Uint64
+	dropped   atomic.Uint64
+}
+
+// Subscription reports queue delivery outcomes for a single subscriber.
+type Subscription struct {
+	sub    *subscriber
+	Events <-chan Event
+	Cancel func()
+}
+
+// Counts reports events placed on this queue and events skipped because
+// it was full. Counts are final once the session or subscription closes.
+func (s *Subscription) Counts() (delivered, dropped uint64) {
+	if s.sub == nil {
+		return 0, 0
+	}
+	return s.sub.delivered.Load(), s.sub.dropped.Load()
 }
 
 func (s *Session) ID() string {
@@ -86,18 +105,25 @@ func (s *Session) ContextCall(ctx context.Context, method string, params any, re
 }
 
 func (s *Session) Subscribe(buffer int) (<-chan Event, func()) {
+	subscription := s.SubscribeTracked(buffer)
+	return subscription.Events, subscription.Cancel
+}
+
+// SubscribeTracked subscribes with nonblocking queue delivery accounting.
+func (s *Session) SubscribeTracked(buffer int) *Subscription {
 	if buffer < 0 {
 		buffer = 0
 	}
 
 	ch := make(chan Event, buffer)
+	sub := &subscriber{ch: ch}
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		close(ch)
 
-		return ch, func() {}
+		return &Subscription{sub: sub, Events: ch, Cancel: func() {}}
 	}
 
 	id := s.nextID
@@ -105,7 +131,7 @@ func (s *Session) Subscribe(buffer int) (<-chan Event, func()) {
 	if s.subscribers == nil {
 		s.subscribers = make(map[int]*subscriber)
 	}
-	s.subscribers[id] = &subscriber{ch: ch}
+	s.subscribers[id] = sub
 	s.mu.Unlock()
 
 	cancel := func() {
@@ -118,7 +144,7 @@ func (s *Session) Subscribe(buffer int) (<-chan Event, func()) {
 		s.mu.Unlock()
 	}
 
-	return ch, cancel
+	return &Subscription{sub: sub, Events: ch, Cancel: sync.OnceFunc(cancel)}
 }
 
 func (s *Session) publish(event Event) {
@@ -126,7 +152,9 @@ func (s *Session) publish(event Event) {
 	for _, subscriber := range s.subscribers {
 		select {
 		case subscriber.ch <- event:
+			subscriber.delivered.Add(1)
 		default:
+			subscriber.dropped.Add(1)
 		}
 	}
 	s.mu.RUnlock()
