@@ -44,7 +44,7 @@ With Chrome or Chromium installed, run the opt-in integration tests from
 the repository root.
 
 ```sh
-NAVIGO_TEST_CHROME=1 go test -race -count=1 -run '^TestNetwork(Observer|Outcomes)WithLocalChrome$' .
+NAVIGO_TEST_CHROME=1 go test -race -count=1 -run '^TestNetwork(Observer|Outcomes|Restart)WithLocalChrome$' .
 ```
 
 The first test launches a headless browser with a temporary profile. A loopback
@@ -61,10 +61,17 @@ declared bytes. The page must detect the failed read, and the observer must
 report a failed transfer. The observer exposes both request starts in the
 redirect chain. Its high-level events omit the intermediate redirect status.
 
-Explicit runs fail if Chrome cannot start. The default suite and short mode
-skip these tests. Both use new profiles. They exercise observer lifetimes
-and transfer outcomes within one browser process per test. Browser process
-restart and recovery still need a separate test.
+The restart test stops Chrome while the server holds a request open.
+It checks that the server sees a disconnect and the first observer drains
+within ten seconds. Chrome may report a transfer failure or simply close
+the stream. Neither outcome establishes a successful response. The test
+launches another browser and checks that the new observer sees only its
+own fixture request and the old counters stay fixed.
+
+Each launch uses a temporary profile. The restart test explicitly starts
+a new process and opens a new connection. It makes no claim of automatic
+reconnection or recovery of undelivered events. Explicit runs fail if
+Chrome cannot start. The default suite and short mode skip these tests.
 
 ## Downloads
 

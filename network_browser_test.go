@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 	"github.com/albertocavalcante/navigo/launcher"
 )
 
-func localObserverPage(t *testing.T) (context.Context, *Page, []byte) {
+func localObserverPage(t *testing.T) (context.Context, *Page, []byte, func() error) {
 	t.Helper()
 	if testing.Short() || os.Getenv("NAVIGO_TEST_CHROME") != "1" {
 		t.Skip("set NAVIGO_TEST_CHROME=1 to run with local Chrome")
@@ -28,8 +29,9 @@ func localObserverPage(t *testing.T) (context.Context, *Page, []byte) {
 	if err != nil {
 		t.Fatalf("launch local Chrome: %v", err)
 	}
+	stop := sync.OnceValue(proc.Close)
 	t.Cleanup(func() {
-		if closeErr := proc.Close(); closeErr != nil {
+		if closeErr := stop(); closeErr != nil {
 			t.Errorf("close local Chrome: %v", closeErr)
 		}
 	})
@@ -42,13 +44,13 @@ func localObserverPage(t *testing.T) (context.Context, *Page, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ctx, page, html
+	return ctx, page, html, stop
 }
 
 // Each observer has its own expected window. Count the server's requests
 // independently, since observer counters alone cannot detect a missing request.
 func TestNetworkObserverWithLocalChrome(t *testing.T) {
-	ctx, page, html := localObserverPage(t)
+	ctx, page, html, _ := localObserverPage(t)
 	var hits [2]atomic.Int32
 	mux := http.NewServeMux()
 	for i, doc := range []struct {
@@ -118,7 +120,7 @@ func checkChromeWindow(t *testing.T, ctx context.Context, o *NetworkObserver, do
 			t.Fatalf("timed out after %d of %d documents", finished, len(want))
 		case event, ok := <-o.Events():
 			if !ok {
-				checkChromeAccounting(t, o, delivered)
+				checkChromeAccounting(t, o, delivered, context.Canceled)
 				if finished != len(want) {
 					t.Fatalf("observer ended after %d of %d documents", finished, len(want))
 				}
@@ -166,11 +168,11 @@ func checkChromeWindow(t *testing.T, ctx context.Context, o *NetworkObserver, do
 	}
 }
 
-func checkChromeAccounting(t *testing.T, o *NetworkObserver, delivered uint64) {
+func checkChromeAccounting(t *testing.T, o *NetworkObserver, delivered uint64, wantErr error) {
 	t.Helper()
 	stats := o.Stats()
 	assertNetworkObserverAccounting(t, stats)
-	if !errors.Is(o.Err(), context.Canceled) || stats.Delivered != delivered ||
+	if !errors.Is(o.Err(), wantErr) || stats.Delivered != delivered ||
 		stats.RawDropped+stats.Dropped+stats.Rejected+stats.Abandoned != 0 {
 		t.Fatalf("read %d events, final stats %+v, error %v", delivered, stats, o.Err())
 	}
@@ -179,7 +181,7 @@ func checkChromeAccounting(t *testing.T, o *NetworkObserver, delivered uint64) {
 // Chrome reuses a request ID for a redirect. A separate fetch receives
 // HTTP 200 but fails while reading the deliberately short response.
 func TestNetworkOutcomesWithLocalChrome(t *testing.T) {
-	ctx, page, html := localObserverPage(t)
+	ctx, page, html, _ := localObserverPage(t)
 	var redirects, pages, partials atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /redirect", func(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +247,7 @@ func TestNetworkOutcomesWithLocalChrome(t *testing.T) {
 			t.Fatalf("timed out after %d of %d fixture events", index, len(want))
 		case event, ok := <-o.Events():
 			if !ok {
-				checkChromeAccounting(t, o, delivered)
+				checkChromeAccounting(t, o, delivered, context.Canceled)
 				if index != len(want) {
 					t.Fatalf("observer ended after %d of %d fixture events", index, len(want))
 				}
@@ -289,6 +291,122 @@ func TestNetworkOutcomesWithLocalChrome(t *testing.T) {
 			index++
 			if index == len(want) {
 				o.Close()
+			}
+		}
+	}
+}
+
+// Stop the process with an outstanding request. Closing the observer or
+// client first would hide failures to notice that the source has gone away.
+func TestNetworkRestartWithLocalChrome(t *testing.T) {
+	ctx, page, html, stop := localObserverPage(t)
+	var pendingHits, freshHits atomic.Int32
+	entered, disconnected := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /start", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(html)
+	})
+	mux.HandleFunc("GET /pending", func(_ http.ResponseWriter, r *http.Request) {
+		if pendingHits.Add(1) != 1 {
+			return
+		}
+		close(entered)
+		select {
+		case <-r.Context().Done():
+			close(disconnected)
+		case <-release:
+		}
+	})
+	mux.HandleFunc("GET /fresh", func(w http.ResponseWriter, _ *http.Request) {
+		freshHits.Add(1)
+		_, _ = w.Write(html)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	defer close(release)
+
+	start, pending, fresh := server.URL+"/start", server.URL+"/pending", server.URL+"/fresh"
+	if _, err := page.Goto(ctx, start); err != nil {
+		t.Fatal(err)
+	}
+	old, err := page.ObserveNetwork(ctx, WithNetworkObserverBuffer(128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if _, err = page.Evaluate(ctx, `void fetch('/pending').catch(() => {})`); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("pending request did not reach the server")
+	}
+	end, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err = stop(); err != nil {
+		t.Fatalf("stop first Chrome: %v", err)
+	}
+	select {
+	case <-disconnected:
+	case <-end.Done():
+		t.Fatal("server never observed the disconnect")
+	}
+	checkInterruptedChrome(t, end, old, pending)
+	frozen := old.Stats()
+
+	nextCtx, nextPage, _, _ := localObserverPage(t)
+	next, err := nextPage.ObserveNetwork(nextCtx, WithNetworkObserverBuffer(128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if _, err = nextPage.Goto(nextCtx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	documents := map[string]int{start: http.StatusOK, pending: 0, fresh: http.StatusOK}
+	checkChromeWindow(t, nextCtx, next, documents, fresh)
+	if pendingHits.Load() != 1 || freshHits.Load() != 1 {
+		t.Fatalf("server requests: pending=%d fresh=%d", pendingHits.Load(), freshHits.Load())
+	}
+	if old.Stats() != frozen || old.Err() != nil {
+		t.Fatal("first observer changed after relaunch")
+	}
+}
+
+// Chrome may emit a failure before disconnecting, or the stream may end
+// with no terminal event. In either case there was no successful response.
+func checkInterruptedChrome(t *testing.T, ctx context.Context, o *NetworkObserver, pending string) {
+	t.Helper()
+	var delivered uint64
+	var id string
+	var failed bool
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("observer did not drain after process exit")
+		case event, ok := <-o.Events():
+			if !ok {
+				if ctx.Err() != nil || id == "" {
+					t.Fatal("expected a pending request and timely source closure")
+				}
+				checkChromeAccounting(t, o, delivered, nil)
+				return
+			}
+			delivered++
+			if event.Kind == NetworkEventRequestStarted && event.URL == pending {
+				if id != "" || event.RequestID == "" || event.Method != http.MethodGet {
+					t.Fatal("expected one identifiable pending GET")
+				}
+				id = event.RequestID
+				continue
+			}
+			if event.URL == pending || (id != "" && event.RequestID == id) {
+				if id == "" || event.RequestID != id || failed || event.Kind != NetworkEventLoadingFailed {
+					t.Fatalf("unexpected event for interrupted request: %s", event.Kind)
+				}
+				failed = true
 			}
 		}
 	}
