@@ -40,24 +40,31 @@ These counters only cover the lifetime of this subscription.
 
 ### Verify a local Chrome run
 
-With Chrome or Chromium installed, run the opt-in integration test from
+With Chrome or Chromium installed, run the opt-in integration tests from
 the repository root.
 
 ```sh
-NAVIGO_TEST_CHROME=1 go test -race -count=1 -run '^TestNetworkObserverWithLocalChrome$' .
+NAVIGO_TEST_CHROME=1 go test -race -count=1 -run '^TestNetwork(Observer|Outcomes)WithLocalChrome$' .
 ```
 
-The test launches a fresh headless browser with a temporary profile. A loopback
+The first test launches a headless browser with a temporary profile. A loopback
 server counts one GET for each of two local documents. One observer sees the
 first document, another sees the second, and a third spans both. The test
 checks the request, response status and completion for each document, drains
 the closed observers and reconciles the counters. Unrelated browser events
 count toward deliveries but cannot satisfy a document check.
 
-An explicit run fails if Chrome cannot start. The default suite and short
-mode skip this test. This covers two controlled navigations on one page.
-It leaves redirects, failed requests and browser process restarts untested
-by this fixture.
+The second test counts three server requests across two browser request
+IDs. A local redirect leads to a successful page load. A separate fetch
+receives HTTP 200, then the server closes the connection after five of ten
+declared bytes. The page must detect the failed read, and the observer must
+report a failed transfer. The observer exposes both request starts in the
+redirect chain. Its high-level events omit the intermediate redirect status.
+
+Explicit runs fail if Chrome cannot start. The default suite and short mode
+skip these tests. Both use new profiles. They exercise observer lifetimes
+and transfer outcomes within one browser process per test. Browser process
+restart and recovery still need a separate test.
 
 ## Downloads
 
