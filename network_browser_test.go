@@ -13,9 +13,8 @@ import (
 	"github.com/albertocavalcante/navigo/launcher"
 )
 
-// Each observer has its own expected window. Count the server's requests
-// independently, since observer counters alone cannot detect a missing request.
-func TestNetworkObserverWithLocalChrome(t *testing.T) {
+func localObserverPage(t *testing.T) (context.Context, *Page, []byte) {
+	t.Helper()
 	if testing.Short() || os.Getenv("NAVIGO_TEST_CHROME") != "1" {
 		t.Skip("set NAVIGO_TEST_CHROME=1 to run with local Chrome")
 	}
@@ -23,6 +22,33 @@ func TestNetworkObserverWithLocalChrome(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	t.Cleanup(cancel)
+	proc, err := (launcher.Local{}).Launch(ctx, launcher.Options{Headless: true})
+	if err != nil {
+		t.Fatalf("launch local Chrome: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := proc.Close(); closeErr != nil {
+			t.Errorf("close local Chrome: %v", closeErr)
+		}
+	})
+	browser, err := Connect(ctx, proc.RemoteURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = browser.Close() })
+	page, err := browser.NewPage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ctx, page, html
+}
+
+// Each observer has its own expected window. Count the server's requests
+// independently, since observer counters alone cannot detect a missing request.
+func TestNetworkObserverWithLocalChrome(t *testing.T) {
+	ctx, page, html := localObserverPage(t)
 	var hits [2]atomic.Int32
 	mux := http.NewServeMux()
 	for i, doc := range []struct {
@@ -40,26 +66,6 @@ func TestNetworkObserverWithLocalChrome(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-	proc, err := (launcher.Local{}).Launch(ctx, launcher.Options{Headless: true})
-	if err != nil {
-		t.Fatalf("launch local Chrome: %v", err)
-	}
-	defer func() {
-		if closeErr := proc.Close(); closeErr != nil {
-			t.Errorf("close local Chrome: %v", closeErr)
-		}
-	}()
-	browser, err := Connect(ctx, proc.RemoteURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = browser.Close() }()
-	page, err := browser.NewPage(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	observe := func() *NetworkObserver {
 		t.Helper()
 		o, err := page.ObserveNetwork(ctx, WithNetworkObserverBuffer(128))
@@ -112,11 +118,9 @@ func checkChromeWindow(t *testing.T, ctx context.Context, o *NetworkObserver, do
 			t.Fatalf("timed out after %d of %d documents", finished, len(want))
 		case event, ok := <-o.Events():
 			if !ok {
-				stats := o.Stats()
-				assertNetworkObserverAccounting(t, stats)
-				if finished != len(want) || !errors.Is(o.Err(), context.Canceled) || stats.Delivered != delivered ||
-					stats.RawDropped+stats.Dropped+stats.Rejected+stats.Abandoned != 0 {
-					t.Fatalf("finished %d/%d, read %d, final stats %+v, error %v", finished, len(want), delivered, stats, o.Err())
+				checkChromeAccounting(t, o, delivered)
+				if finished != len(want) {
+					t.Fatalf("observer ended after %d of %d documents", finished, len(want))
 				}
 				return
 			}
@@ -157,6 +161,134 @@ func checkChromeWindow(t *testing.T, ctx context.Context, o *NetworkObserver, do
 				if finished == len(want) {
 					o.Close()
 				}
+			}
+		}
+	}
+}
+
+func checkChromeAccounting(t *testing.T, o *NetworkObserver, delivered uint64) {
+	t.Helper()
+	stats := o.Stats()
+	assertNetworkObserverAccounting(t, stats)
+	if !errors.Is(o.Err(), context.Canceled) || stats.Delivered != delivered ||
+		stats.RawDropped+stats.Dropped+stats.Rejected+stats.Abandoned != 0 {
+		t.Fatalf("read %d events, final stats %+v, error %v", delivered, stats, o.Err())
+	}
+}
+
+// Chrome reuses a request ID for a redirect. A separate fetch receives
+// HTTP 200 but fails while reading the deliberately short response.
+func TestNetworkOutcomesWithLocalChrome(t *testing.T) {
+	ctx, page, html := localObserverPage(t)
+	var redirects, pages, partials atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /redirect", func(w http.ResponseWriter, r *http.Request) {
+		redirects.Add(1)
+		http.Redirect(w, r, "/page", http.StatusFound)
+	})
+	mux.HandleFunc("GET /page", func(w http.ResponseWriter, _ *http.Request) {
+		pages.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write(html)
+	})
+	mux.HandleFunc("GET /partial", func(w http.ResponseWriter, _ *http.Request) {
+		partials.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "10")
+		_, _ = w.Write([]byte("short"))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	o, err := page.ObserveNetwork(ctx, WithNetworkObserverBuffer(128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	if _, err = page.Goto(ctx, server.URL+"/redirect"); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := page.Evaluate(ctx, `fetch('/partial').then(async response => {
+		try {
+			await response.arrayBuffer();
+			return 'complete';
+		} catch {
+			return 'body failed';
+		}
+	})`)
+	if err != nil || outcome != "body failed" {
+		t.Fatalf("expected the browser to reject the short body, got %v (%v)", outcome, err)
+	}
+	if redirects.Load() != 1 || pages.Load() != 1 || partials.Load() != 1 {
+		t.Fatalf("server requests: redirect=%d page=%d partial=%d", redirects.Load(), pages.Load(), partials.Load())
+	}
+
+	type step struct {
+		kind NetworkEventKind
+		path string
+	}
+	want := []step{
+		{NetworkEventRequestStarted, "/redirect"},
+		{NetworkEventRequestStarted, "/page"},
+		{NetworkEventResponseReceived, "/page"},
+		{NetworkEventLoadingFinished, ""},
+		{NetworkEventRequestStarted, "/partial"},
+		{NetworkEventResponseReceived, "/partial"},
+		{NetworkEventLoadingFailed, ""},
+	}
+	var documentID, partialID string
+	var delivered uint64
+	var index int
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out after %d of %d fixture events", index, len(want))
+		case event, ok := <-o.Events():
+			if !ok {
+				checkChromeAccounting(t, o, delivered)
+				if index != len(want) {
+					t.Fatalf("observer ended after %d of %d fixture events", index, len(want))
+				}
+				return
+			}
+			delivered++
+			switch event.URL {
+			case server.URL + "/redirect", server.URL + "/page", server.URL + "/partial":
+			default:
+				if event.RequestID == "" || (event.RequestID != documentID && event.RequestID != partialID) {
+					continue // unrelated traffic such as a favicon
+				}
+			}
+			if index == len(want) || event.Kind != want[index].kind {
+				t.Fatalf("unexpected fixture event %s at step %d", event.Kind, index)
+			}
+			path := want[index].path
+			if path != "" && event.URL != server.URL+path {
+				t.Fatalf("unexpected route at step %d", index)
+			}
+			if event.Kind == NetworkEventResponseReceived && event.Status != http.StatusOK {
+				t.Fatalf("unexpected HTTP status %d at step %d", event.Status, index)
+			}
+			if event.Kind == NetworkEventRequestStarted {
+				if event.Method != http.MethodGet || event.RequestID == "" {
+					t.Fatalf("expected GET with a request ID at step %d", index)
+				}
+				switch path {
+				case "/redirect":
+					documentID = event.RequestID
+				case "/partial":
+					partialID = event.RequestID
+					if partialID == documentID {
+						t.Fatal("partial response shared the document request ID")
+					}
+				}
+			}
+			if (partialID == "" && event.RequestID != documentID) || (partialID != "" && event.RequestID != partialID) {
+				t.Fatalf("wrong request ID at step %d", index)
+			}
+			index++
+			if index == len(want) {
+				o.Close()
 			}
 		}
 	}
