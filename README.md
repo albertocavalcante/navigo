@@ -38,6 +38,27 @@ Explicit `Close()` reports `context.Canceled` unless a queued decode fails first
 or the observer already finished. Ordinary source closure leaves `Err()` nil.
 These counters only cover the lifetime of this subscription.
 
+### Verify a local Chrome run
+
+With Chrome or Chromium installed, run the opt-in integration test from
+the repository root.
+
+```sh
+NAVIGO_TEST_CHROME=1 go test -race -count=1 -run '^TestNetworkObserverWithLocalChrome$' .
+```
+
+The test launches a fresh headless browser with a temporary profile. A loopback
+server counts one GET for each of two local documents. One observer sees the
+first document, another sees the second, and a third spans both. The test
+checks the request, response status and completion for each document, drains
+the closed observers and reconciles the counters. Unrelated browser events
+count toward deliveries but cannot satisfy a document check.
+
+An explicit run fails if Chrome cannot start. The default suite and short
+mode skip this test. This covers two controlled navigations on one page.
+It leaves redirects, failed requests and browser process restarts untested
+by this fixture.
+
 ## Downloads
 
 Enable downloads once, trigger one, then wait. The browser writes GUID-named
