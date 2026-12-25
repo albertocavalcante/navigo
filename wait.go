@@ -49,6 +49,9 @@ func WithPollInterval(interval time.Duration) WaitOption {
 // A poll that fails because the document was being replaced, by a navigation
 // or reload, is retried. Other failures, such as an invalid selector, are
 // returned at once.
+//
+// Give ctx a deadline: a page whose execution context stays stale or missing
+// looks like one that is still loading, and is retried until ctx ends.
 func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...WaitOption) (*Element, error) {
 	config := defaultWaitConfig()
 	for _, opt := range opts {
@@ -68,6 +71,17 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 
 	// retried is the latest poll's transient failure, reported if ctx ends.
 	var retried error
+	ended := func() error {
+		if retried != nil {
+			return fmt.Errorf("wait for selector %q: %w (last attempt: %w)", selector, ctx.Err(), retried)
+		}
+		return fmt.Errorf("wait for selector %q: %w", selector, ctx.Err())
+	}
+	// interrupted reports whether err is only ctx ending in the middle of a poll.
+	interrupted := func(err error) bool {
+		return ctx.Err() != nil && errors.Is(err, ctx.Err())
+	}
+
 	for {
 		element, err := p.QuerySelector(ctx, selector)
 		if err == nil {
@@ -77,8 +91,14 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 				return element, nil
 			}
 			if releaseErr := releaseTransientElement(ctx, element); releaseErr != nil {
+				if interrupted(releaseErr) {
+					return nil, ended()
+				}
 				return nil, fmt.Errorf("wait for selector %q: %w", selector, errors.Join(err, releaseErr))
 			}
+		}
+		if interrupted(err) {
+			return nil, ended()
 		}
 		if err != nil && !isDocumentReplaced(err) {
 			return nil, err
@@ -87,10 +107,7 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 
 		select {
 		case <-ctx.Done():
-			if retried != nil {
-				return nil, fmt.Errorf("wait for selector %q: %w (last attempt: %w)", selector, ctx.Err(), retried)
-			}
-			return nil, fmt.Errorf("wait for selector %q: %w", selector, ctx.Err())
+			return nil, ended()
 		case <-ticker.C:
 		}
 	}

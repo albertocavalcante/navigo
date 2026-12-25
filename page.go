@@ -449,7 +449,8 @@ func (p *Page) WaitForNavigationUntil(ctx context.Context, until WaitUntil) erro
 }
 
 func (p *Page) startEventLoop() {
-	events, cancel := p.session.Subscribe(32)
+	// Page state is rebuilt from these events, so none may be dropped.
+	events, cancel := p.session.SubscribeLossless()
 	p.mu.Lock()
 	if p.eventDone == nil {
 		p.eventDone = make(chan struct{})
@@ -460,6 +461,8 @@ func (p *Page) startEventLoop() {
 
 	go func() {
 		defer close(done)
+		// A decode failure ends the loop early; stop the queue from growing.
+		defer cancel()
 		for event := range events {
 			switch event.Method {
 			case cdppage.EventLifecycleEvent:

@@ -26,6 +26,7 @@ type Session struct {
 
 type subscriber struct {
 	ch        chan Event
+	queue     *eventQueue // set for a lossless subscriber, which ch then feeds
 	delivered atomic.Uint64
 	dropped   atomic.Uint64
 }
@@ -147,9 +148,109 @@ func (s *Session) SubscribeTracked(buffer int) *Subscription {
 	return &Subscription{sub: sub, Events: ch, Cancel: sync.OnceFunc(cancel)}
 }
 
+// eventQueue holds the events a lossless subscriber has not received yet.
+type eventQueue struct {
+	mu     sync.Mutex
+	events []Event
+	ended  bool          // no more events will be added
+	wake   chan struct{} // signals a change to events or ended
+	stop   chan struct{} // closed by the subscription's cancel
+}
+
+func (q *eventQueue) add(event Event) {
+	q.mu.Lock()
+	q.events = append(q.events, event)
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *eventQueue) end() {
+	q.mu.Lock()
+	q.ended = true
+	q.mu.Unlock()
+	q.signal()
+}
+
+func (q *eventQueue) signal() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+// forward moves queued events to out until the queue has ended and is empty,
+// or the subscription is canceled. It closes out.
+func (q *eventQueue) forward(out chan<- Event) {
+	defer close(out)
+
+	for {
+		q.mu.Lock()
+		events, ended := q.events, q.ended
+		q.events = nil
+		q.mu.Unlock()
+
+		for _, event := range events {
+			select {
+			case out <- event:
+			case <-q.stop:
+				return
+			}
+		}
+		if len(events) > 0 {
+			continue
+		}
+		if ended {
+			return
+		}
+
+		select {
+		case <-q.wake:
+		case <-q.stop:
+			return
+		}
+	}
+}
+
+// SubscribeLossless subscribes without dropping events: those not yet received
+// are queued without limit. Use it when a missed event would leave state wrong.
+// The channel closes after cancel, which discards the queue, or once the
+// session has ended and the queue is drained. A caller that stops receiving
+// must call cancel.
+func (s *Session) SubscribeLossless() (<-chan Event, func()) {
+	out := make(chan Event)
+	queue := &eventQueue{wake: make(chan struct{}, 1), stop: make(chan struct{})}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed {
+		close(out)
+		return out, func() {}
+	}
+
+	id := s.nextID
+	s.nextID++
+	if s.subscribers == nil {
+		s.subscribers = make(map[int]*subscriber)
+	}
+	s.subscribers[id] = &subscriber{queue: queue}
+	go queue.forward(out)
+
+	return out, sync.OnceFunc(func() {
+		s.mu.Lock()
+		delete(s.subscribers, id)
+		s.mu.Unlock()
+		close(queue.stop)
+	})
+}
+
 func (s *Session) publish(event Event) {
 	s.mu.RLock()
 	for _, subscriber := range s.subscribers {
+		if subscriber.queue != nil {
+			subscriber.queue.add(event)
+			continue
+		}
 		select {
 		case subscriber.ch <- event:
 			subscriber.delivered.Add(1)
@@ -171,6 +272,10 @@ func (s *Session) closeSubscribers() {
 	s.mu.Unlock()
 
 	for _, subscriber := range subscribers {
+		if subscriber.queue != nil {
+			subscriber.queue.end()
+			continue
+		}
 		close(subscriber.ch)
 	}
 }

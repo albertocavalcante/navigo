@@ -229,18 +229,25 @@ func TestPageWaitForSelectorReportsLastRetriedError(t *testing.T) {
 	defer cancel()
 	done := make(chan waitOutcome, 1)
 	go func() {
-		// The long interval leaves ctx as the only way out after one poll.
-		element, err := page.WaitForSelector(ctx, "#app", WithPollInterval(time.Hour))
+		element, err := page.WaitForSelector(ctx, "#app", WithPollInterval(time.Millisecond))
 		done <- waitOutcome{element, err}
 	}()
 	serveScript(t, transport, []scriptedReply{replyDocument, replyQuery.failing("Could not find node with given id")})
-	// Let the poll consume the reply before ctx ends.
-	time.Sleep(50 * time.Millisecond)
+	// The next poll's request shows the failure was consumed. ctx then ends
+	// while that poll is waiting for its reply.
+	select {
+	case <-transport.sends:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the second poll")
+	}
 	cancel()
 
 	outcome := awaitOutcome(t, done)
 	if !errors.Is(outcome.err, context.Canceled) {
 		t.Fatalf("page.WaitForSelector() error = %v, want context.Canceled", outcome.err)
+	}
+	if !strings.HasPrefix(outcome.err.Error(), `wait for selector "#app": `) {
+		t.Fatalf("page.WaitForSelector() error = %v, want the wait prefix", outcome.err)
 	}
 	var protocolErr *cdp.Error
 	if !errors.As(outcome.err, &protocolErr) {

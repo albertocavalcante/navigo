@@ -260,7 +260,8 @@ func (p *Page) ensureRouteLoop() error {
 	done := p.routeDone
 	p.mu.Unlock()
 
-	events, cancel := p.session.Subscribe(32)
+	// A dropped Fetch.requestPaused would leave its request hanging.
+	events, cancel := p.session.SubscribeLossless()
 	p.mu.Lock()
 	p.routeCancel = cancel
 	p.mu.Unlock()
