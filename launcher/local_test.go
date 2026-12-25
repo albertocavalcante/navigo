@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -28,7 +29,8 @@ func TestLocalLaunchAndCloseTemporaryProfile(t *testing.T) {
 	if got, want := process.RemoteURL(), "http://127.0.0.1:43210"; got != want {
 		t.Fatalf("RemoteURL() = %q, want %q", got, want)
 	}
-	if info, err := os.Stat(profileDir); err != nil || info.Mode().Perm() != 0o700 {
+	// Windows has no Unix permission bits: every directory reports 0777.
+	if info, err := os.Stat(profileDir); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
 		t.Fatalf("profile stat = (%v, %v), want mode 0700", info, err)
 	}
 	if err := process.Close(); err != nil {
@@ -56,6 +58,74 @@ func TestLocalLaunchPreservesConfiguredProfile(t *testing.T) {
 	if _, err := os.Stat(profileDir); err != nil {
 		t.Fatalf("configured profile was removed: %v", err)
 	}
+}
+
+func TestProcessCloseIsPromptWhenBrowserCannotBeAsked(t *testing.T) {
+	// The helper serves no DevTools endpoint, so only a signal or kill works.
+	local := Local{CommandContext: helperCommandContext, PollInterval: time.Millisecond}
+	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	start := time.Now()
+	if err := process.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 1900*time.Millisecond {
+		t.Errorf("Close() took %v, want less than the 2s kill timeout", elapsed)
+	}
+	if err := process.Close(); err != nil {
+		t.Errorf("second Close() error = %v", err)
+	}
+}
+
+func TestProcessCloseWithLocalChrome(t *testing.T) {
+	if os.Getenv("NAVIGO_TEST_CHROME") != "1" {
+		t.Skip("set NAVIGO_TEST_CHROME=1 to run against a local Chrome")
+	}
+	for _, tc := range []struct {
+		name       string
+		unasked    bool // hide the DevTools endpoint from Close
+		cleanExits bool
+	}{
+		{name: "asked to close", cleanExits: runtime.GOOS == "windows"},
+		{name: "endpoint unknown", unasked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			process, err := Local{}.Launch(t.Context(), Options{ExecutablePath: localChrome(t), Headless: true})
+			if err != nil {
+				t.Fatalf("Launch() error = %v", err)
+			}
+			profileDir := process.UserDataDir()
+			if tc.unasked {
+				if err := os.Remove(filepath.Join(profileDir, "DevToolsActivePort")); err != nil {
+					t.Errorf("remove DevToolsActivePort: %v", err)
+				}
+			}
+			start := time.Now()
+			if err := process.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+			t.Logf("Close() took %v", time.Since(start))
+			// Exit status 0 shows the browser shut itself down, not that it was killed.
+			if err := process.Wait(); tc.cleanExits && err != nil {
+				t.Errorf("Wait() error = %v, want a clean exit", err)
+			}
+			if _, err := os.Stat(profileDir); !os.IsNotExist(err) {
+				t.Errorf("temporary profile still exists: %v", err)
+			}
+		})
+	}
+}
+
+// localChrome returns Chrome's default Windows path, which is not on PATH, and
+// defers to discovery elsewhere.
+func localChrome(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	return filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe")
 }
 
 func TestLocalResolveExecutable(t *testing.T) {
