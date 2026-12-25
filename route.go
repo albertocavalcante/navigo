@@ -308,7 +308,8 @@ func (p *Page) ensureRouteLoop() error {
 			entry := p.matchRoute(*paused)
 			if entry == nil {
 				req := newInterceptedRequest(p, *paused)
-				_ = req.continueUnresolved(routeCtx)
+				// The reply may be slow or lost; later requests must not wait.
+				go func() { _ = req.continueUnresolved(routeCtx) }()
 				continue
 			}
 
