@@ -17,6 +17,10 @@ import (
 	cdptarget "github.com/albertocavalcante/navigo/cdp/proto/target"
 )
 
+// errNoMainWorldContext reports that the main frame has no execution context
+// yet, as happens between the old document's teardown and the new one.
+var errNoMainWorldContext = errors.New("call page function: no main-world execution context recorded")
+
 type Page struct {
 	browser   *Browser
 	targetID  cdptarget.TargetID
@@ -934,7 +938,7 @@ func (p *Page) mainWorldExecutionContextID() (cdpruntime.ExecutionContextID, err
 		}
 	}
 
-	return 0, errors.New("call page function: no main-world execution context recorded")
+	return 0, errNoMainWorldContext
 }
 
 func (p *Page) documentNodeID(ctx context.Context) (cdpdom.NodeID, error) {
