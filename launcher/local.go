@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/albertocavalcante/navigo/cdp"
@@ -22,7 +23,8 @@ import (
 const (
 	defaultStartupTimeout = 15 * time.Second
 	defaultPollInterval   = 50 * time.Millisecond
-	closeRequestTimeout   = time.Second
+	// A browser that has only just started can take seconds to answer.
+	closeRequestTimeout = 5 * time.Second
 )
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
@@ -109,7 +111,7 @@ func (p *Process) Close() error {
 				closeErr = fmt.Errorf("wait for browser process: %w", err)
 			}
 		case <-time.After(2 * time.Second):
-			if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && closeErr == nil {
+			if err := p.cmd.Process.Kill(); !isProcessGone(err) && closeErr == nil {
 				closeErr = fmt.Errorf("kill browser process: %w", err)
 			}
 			if err := <-done; err != nil && !isExpectedProcessExit(err) && closeErr == nil {
@@ -130,7 +132,7 @@ func (p *Process) Close() error {
 // once if it cannot be asked.
 func (p *Process) requestExit() error {
 	if runtime.GOOS != "windows" {
-		if err := p.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		if err := p.cmd.Process.Signal(os.Interrupt); !isProcessGone(err) {
 			return fmt.Errorf("interrupt browser process: %w", err)
 		}
 		return nil
@@ -138,7 +140,7 @@ func (p *Process) requestExit() error {
 	if p.askToClose() {
 		return nil
 	}
-	if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := p.cmd.Process.Kill(); !isProcessGone(err) {
 		return fmt.Errorf("kill browser process: %w", err)
 	}
 	return nil
@@ -381,6 +383,14 @@ func parseDevToolsActivePort(data []byte) (string, error) {
 		return "", errors.New("parse DevToolsActivePort: invalid browser websocket path")
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(port), nil
+}
+
+// isProcessGone reports that signalling or killing the process needs no
+// further action. Once Wait has released the handle, Windows reports EINVAL
+// instead of os.ErrProcessDone.
+func isProcessGone(err error) bool {
+	return err == nil || errors.Is(err, os.ErrProcessDone) ||
+		(runtime.GOOS == "windows" && errors.Is(err, syscall.EINVAL))
 }
 
 func isExpectedProcessExit(err error) bool {
