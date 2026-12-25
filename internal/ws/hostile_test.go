@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"runtime"
 	"sync"
 	"testing"
@@ -368,6 +369,14 @@ func TestDialRefusesOversizeHandshake(t *testing.T) {
 			return
 		}
 		defer func() { _ = conn.Close() }()
+
+		// Closing with input unread resets the connection, and Windows then
+		// discards what the client has not read yet. So take the request, and
+		// close only once the client has.
+		if _, readErr := http.ReadRequest(bufio.NewReader(conn)); readErr != nil {
+			return
+		}
+		defer func() { _, _ = io.Copy(io.Discard, conn) }()
 
 		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n"))
 		for range 100 {
