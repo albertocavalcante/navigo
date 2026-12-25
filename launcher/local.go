@@ -59,6 +59,8 @@ type Process struct {
 
 	waitOnce sync.Once
 	waitErr  error
+	// exited is closed once the browser has exited and been waited for.
+	exited chan struct{}
 }
 
 // ResolveExecutable returns the explicit or discovered Chrome/Chromium binary
@@ -90,6 +92,7 @@ func (p *Process) Wait() error {
 	}
 	p.waitOnce.Do(func() {
 		p.waitErr = p.cmd.Wait()
+		close(p.exited)
 	})
 	return p.waitErr
 }
@@ -101,23 +104,22 @@ func (p *Process) Close() error {
 	}
 	var closeErr error
 	if p.cmd != nil && p.cmd.Process != nil {
-		if err := p.requestExit(); err != nil {
-			closeErr = err
+		// An exited browser has nothing to ask or kill, and its profile may
+		// by now belong to another one.
+		if !p.hasExited() {
+			if err := p.requestExit(); err != nil {
+				closeErr = err
+			}
+			select {
+			case <-p.exited:
+			case <-time.After(2 * time.Second):
+				if err := p.cmd.Process.Kill(); !isProcessGone(err) && closeErr == nil {
+					closeErr = fmt.Errorf("kill browser process: %w", err)
+				}
+			}
 		}
-		done := make(chan error, 1)
-		go func() { done <- p.Wait() }()
-		select {
-		case err := <-done:
-			if err != nil && !isExpectedProcessExit(err) && closeErr == nil {
-				closeErr = fmt.Errorf("wait for browser process: %w", err)
-			}
-		case <-time.After(2 * time.Second):
-			if err := p.cmd.Process.Kill(); !isProcessGone(err) && closeErr == nil {
-				closeErr = fmt.Errorf("kill browser process: %w", err)
-			}
-			if err := <-done; err != nil && !isExpectedProcessExit(err) && closeErr == nil {
-				closeErr = fmt.Errorf("wait for killed browser process: %w", err)
-			}
+		if err := p.Wait(); err != nil && !isExpectedProcessExit(err) && closeErr == nil {
+			closeErr = fmt.Errorf("wait for browser process: %w", err)
 		}
 	}
 	if p.temporary {
@@ -126,6 +128,15 @@ func (p *Process) Close() error {
 		}
 	}
 	return closeErr
+}
+
+func (p *Process) hasExited() bool {
+	select {
+	case <-p.exited:
+		return true
+	default:
+		return false
+	}
 }
 
 // requestExit starts the shutdown that Close then waits for. Windows cannot
@@ -209,7 +220,9 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		return nil, fmt.Errorf("start browser process: %w", startErr)
 	}
 
-	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary}
+	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{})}
+	// Notice an exit even when nobody is waiting, so Close knows about it.
+	go func() { _ = process.Wait() }()
 	timeout := opts.StartupTimeout
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout

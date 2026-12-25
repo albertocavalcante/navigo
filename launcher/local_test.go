@@ -207,6 +207,11 @@ func TestProcessCloseAgainLeavesNextChromeRunning(t *testing.T) {
 	if closeErr := first.Close(); closeErr != nil {
 		t.Fatalf("first Close() error = %v", closeErr)
 	}
+	// Chrome can leave the file behind, and Launch would take it for the new one.
+	stale := filepath.Join(profileDir, "DevToolsActivePort")
+	if removeErr := os.Remove(stale); removeErr != nil && !os.IsNotExist(removeErr) {
+		t.Fatalf("Remove() error = %v", removeErr)
+	}
 	next, err := Local{}.Launch(t.Context(), options)
 	if err != nil {
 		t.Fatalf("second Launch() error = %v", err)
@@ -219,7 +224,8 @@ func TestProcessCloseAgainLeavesNextChromeRunning(t *testing.T) {
 	select {
 	case err := <-exited:
 		t.Errorf("closing the first browser again ended the next one: %v", err)
-	case <-time.After(2 * time.Second):
+	// Chrome can take a few seconds to exit after Browser.close.
+	case <-time.After(8 * time.Second):
 	}
 	if err := next.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)
