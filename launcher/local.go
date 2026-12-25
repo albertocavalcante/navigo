@@ -13,11 +13,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/albertocavalcante/navigo/cdp"
+	cdpbrowser "github.com/albertocavalcante/navigo/cdp/proto/browser"
+	"github.com/albertocavalcante/navigo/internal/ws"
 )
 
 const (
 	defaultStartupTimeout = 15 * time.Second
 	defaultPollInterval   = 50 * time.Millisecond
+	closeRequestTimeout   = time.Second
 )
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
@@ -93,8 +98,8 @@ func (p *Process) Close() error {
 	}
 	var closeErr error
 	if p.cmd != nil && p.cmd.Process != nil {
-		if err := p.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			closeErr = fmt.Errorf("interrupt browser process: %w", err)
+		if err := p.requestExit(); err != nil {
+			closeErr = err
 		}
 		done := make(chan error, 1)
 		go func() { done <- p.Wait() }()
@@ -118,6 +123,54 @@ func (p *Process) Close() error {
 		}
 	}
 	return closeErr
+}
+
+// requestExit starts the shutdown that Close then waits for. Windows cannot
+// deliver an interrupt, so there the browser is asked over CDP, and killed at
+// once if it cannot be asked.
+func (p *Process) requestExit() error {
+	if runtime.GOOS != "windows" {
+		if err := p.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			return fmt.Errorf("interrupt browser process: %w", err)
+		}
+		return nil
+	}
+	if p.askToClose() {
+		return nil
+	}
+	if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("kill browser process: %w", err)
+	}
+	return nil
+}
+
+// askToClose sends Browser.close and reports whether it reached a DevTools
+// endpoint. It reads DevToolsActivePort again for the browser's unguessable
+// WebSocket path, so another browser that reused the port is never closed.
+func (p *Process) askToClose() bool {
+	data, err := os.ReadFile(filepath.Join(p.userDataDir, "DevToolsActivePort"))
+	if err != nil {
+		return false
+	}
+	remoteURL, err := parseDevToolsActivePort(data)
+	if err != nil {
+		return false
+	}
+	browserPath := strings.TrimSpace(strings.Split(strings.TrimSpace(string(data)), "\n")[1])
+
+	ctx, cancel := context.WithTimeout(context.Background(), closeRequestTimeout)
+	defer cancel()
+	transport, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(remoteURL, "http")+browserPath)
+	if err != nil {
+		return false
+	}
+	conn := cdp.NewConn(transport)
+	defer func() { _ = conn.Close() }()
+	go func() { _ = conn.Run(ctx) }()
+	// The browser may drop the connection before it replies, so an error here
+	// does not mean the request was lost.
+	_ = cdpbrowser.Close().Do(ctx, conn.RootSession())
+	return true
 }
 
 // Launch starts a browser and waits until its CDP discovery endpoint is ready.
