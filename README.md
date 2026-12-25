@@ -98,6 +98,9 @@ The port stays the default, for named profiles too: `Process.RemoteURL` is
 empty over a pipe, no second process can attach or reconnect, and Windows is not
 supported.
 
+A reply or event above `Options.MaxMessageSize` (64 MiB by default) closes the
+pipe and so ends the browser. Raise it for very large PDFs or screenshots.
+
 ## Downloads
 
 Enable downloads once, trigger one, then wait. The browser writes GUID-named

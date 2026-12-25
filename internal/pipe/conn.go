@@ -71,9 +71,9 @@ func New(in, out *os.File, maxMessage int64) (*Conn, error) {
 }
 
 // Send writes data as one message. A message that is refused, or a ctx that
-// ends before the write starts, leaves the connection usable. A failed write
-// closes it, because part of the message may already be in the pipe, and every
-// later Send and Read returns that failure.
+// ends before any of it is written, leaves the connection usable. Any other
+// failed write closes it, because part of the message may be in the pipe, and
+// every later Send and Read returns that failure.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
 	if int64(len(data)) > c.maxMessage {
 		return fmt.Errorf("send CDP pipe message: %w (limit %d bytes)", ErrMessageTooLarge, c.maxMessage)
@@ -96,21 +96,27 @@ func (c *Conn) Send(ctx context.Context, data []byte) error {
 		return fmt.Errorf("send CDP pipe message: %w", err)
 	}
 
+	// One write, so that a message the pipe takes atomically is never left
+	// without its NUL.
+	message := append(append(make([]byte, 0, len(data)+1), data...), 0)
+
 	defer interrupt(ctx, c.out.SetWriteDeadline)()
 
-	_, err := c.out.Write(data)
+	written, err := c.out.Write(message)
 	if err == nil {
-		_, err = c.out.Write([]byte{0})
+		return nil
 	}
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			err = ctxErr
-		}
-
-		return c.fail(fmt.Errorf("send CDP pipe message: %w", err))
+	ctxErr := ctx.Err()
+	interrupted := ctxErr != nil && errors.Is(err, os.ErrDeadlineExceeded)
+	if ctxErr != nil {
+		err = ctxErr
+	}
+	err = fmt.Errorf("send CDP pipe message: %w", err)
+	if interrupted && written == 0 {
+		return err // nothing reached the pipe
 	}
 
-	return nil
+	return c.fail(err)
 }
 
 // Read returns the next message. A ctx that ends leaves the connection usable,

@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -231,12 +233,13 @@ func TestSendWithEndedContextLeavesTheStreamUsable(t *testing.T) {
 	}
 }
 
-// The peer reads nothing, so the pipe fills and the write is cut off.
+// The peer reads nothing, so the pipe fills and the write is cut off part way.
 func TestFailedSendMakesReadFail(t *testing.T) {
-	conn, _, _ := newTestConn(t, 0)
+	conn, fromConn, _ := newTestConn(t, 0)
 	readErr := make(chan error, 1)
+	// No deadline: only the failed Send may end this Read.
 	go func() {
-		_, err := conn.Read(testContext(t))
+		_, err := conn.Read(context.Background())
 		readErr <- err
 	}()
 
@@ -246,11 +249,72 @@ func TestFailedSendMakesReadFail(t *testing.T) {
 	if err := conn.Send(ctx, large); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Send() error = %v, want context.DeadlineExceeded", err)
 	}
-	if err := <-readErr; !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
-		t.Fatalf("Read() error = %v, want the send failure", err)
+	select {
+	case err := <-readErr:
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
+			t.Fatalf("Read() error = %v, want the send failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read() did not fail after the failed Send")
 	}
-	if err := conn.Send(testContext(t), []byte("later")); err == nil {
-		t.Fatal("Send() after a failed send error = nil")
+	if err := fromConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetReadDeadline() error = %v", err)
+	}
+	if _, err := io.Copy(io.Discard, fromConn); err != nil {
+		t.Fatalf("peer did not see the end of the stream: %v", err)
+	}
+	if err := conn.Send(testContext(t), []byte("later")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send() after a failed send error = %v, want the first failure", err)
+	}
+}
+
+// Contexts that end at any moment around a small write, which the pipe takes
+// whole or not at all, must not close a connection whose peer keeps reading.
+func TestCancelledSendsLeaveAHealthyConnectionOpen(t *testing.T) {
+	conn, fromConn, _ := newTestConn(t, 0)
+	const message = `{"id":1,"method":"Runtime.evaluate"}`
+	peer := make(chan error, 1)
+	go func() {
+		reader := bufio.NewReader(fromConn)
+		for {
+			got, err := reader.ReadString(0)
+			switch {
+			case err != nil:
+				peer <- fmt.Errorf("read: %w", err)
+				return
+			case got == "last\x00":
+				peer <- nil
+				return
+			case got != message+"\x00":
+				peer <- fmt.Errorf("broken message %q", got)
+				return
+			}
+		}
+	}()
+
+	var senders sync.WaitGroup
+	for range 16 {
+		senders.Add(1)
+		go func() {
+			defer senders.Done()
+			for i := range 1500 {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Duration(i%60)*10*time.Microsecond)
+				err := conn.Send(ctx, []byte(message))
+				cancel()
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("Send() error = %v", err)
+					return
+				}
+			}
+		}()
+	}
+	senders.Wait()
+
+	if err := conn.Send(testContext(t), []byte("last")); err != nil {
+		t.Fatalf("Send() after the storm error = %v", err)
+	}
+	if err := <-peer; err != nil {
+		t.Fatalf("peer %v", err)
 	}
 }
 
@@ -258,17 +322,42 @@ func TestFailedSendMakesReadFail(t *testing.T) {
 func TestQueuedSendHonoursContext(t *testing.T) {
 	conn, _, _ := newTestConn(t, 0)
 	first := make(chan error, 1)
-	go func() { first <- conn.Send(testContext(t), bytes.Repeat([]byte("a"), 8<<20)) }()
+	go func() { first <- conn.Send(context.Background(), bytes.Repeat([]byte("a"), 8<<20)) }()
 	time.Sleep(50 * time.Millisecond)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if err := conn.Send(ctx, []byte("b")); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("queued Send() error = %v, want context.DeadlineExceeded", err)
+	queued := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		queued <- conn.Send(ctx, []byte("b"))
+	}()
+	select {
+	case err := <-queued:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued Send() error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued Send() ignored its context")
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("the first Send() ended early: %v", err)
+	default:
 	}
 	_ = conn.Close()
 	if err := <-first; err == nil {
 		t.Fatal("blocked Send() after Close error = nil")
+	}
+}
+
+// A message already buffered is not handed out once the connection is closed.
+func TestReadAfterCloseDropsBufferedMessages(t *testing.T) {
+	conn, _, toConn := newTestConn(t, 0)
+	write(t, toConn, "one\x00two\x00")
+	requireRead(t, conn, "one")
+	_ = conn.Close()
+	if got, err := conn.Read(testContext(t)); !errors.Is(err, io.EOF) {
+		t.Fatalf("Read() = (%q, %v), want the closed error", got, err)
 	}
 }
 

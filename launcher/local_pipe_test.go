@@ -81,6 +81,21 @@ func TestLocalLaunchOverAPipe(t *testing.T) {
 	}
 }
 
+// Nothing reads here, so only Close can release the pipe's descriptors.
+func TestLocalPipeCloseReleasesTheTransport(t *testing.T) {
+	process, err := launchPipeHelper(t, "serve", Options{})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	if err := process.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	// io.EOF marks a transport closed here; one left open would get EPIPE.
+	if err := process.Transport().Send(t.Context(), []byte("{}")); !errors.Is(err, io.EOF) {
+		t.Errorf("Send() after Close() error = %v, want the closed transport", err)
+	}
+}
+
 func TestLocalPipeBrowserExitingInTheMiddleOfAMessage(t *testing.T) {
 	process, err := launchPipeHelper(t, "serve", Options{})
 	if err != nil {

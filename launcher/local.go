@@ -65,7 +65,9 @@ type Options struct {
 	// Windows.
 	Pipe bool
 	// MaxMessageSize caps one CDP message over the pipe, in bytes. Zero means
-	// 64 MiB. It has no effect without Pipe: see [Remote.MaxMessageSize].
+	// 64 MiB. A larger message from the browser closes the pipe, which ends the
+	// browser; a larger one to the browser is only refused. It has no effect
+	// without Pipe: see [Remote.MaxMessageSize].
 	MaxMessageSize int64
 }
 
