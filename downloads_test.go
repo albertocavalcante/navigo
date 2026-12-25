@@ -479,6 +479,9 @@ func TestIdleErrorIsTypedAndDiscardable(t *testing.T) {
 	if err := browser.DiscardDownload(idle.GUID); err != nil {
 		t.Fatal(err)
 	}
+	if err := browser.DiscardDownload(idle.GUID); !errors.Is(err, ErrUnknownDownload) {
+		t.Fatalf("second discard: err = %v, want ErrUnknownDownload", err)
+	}
 }
 
 func TestWaitForDownloadGUIDUnknownOrReturned(t *testing.T) {
@@ -509,5 +512,8 @@ func TestWaitForDownloadGUIDUnknownOrReturned(t *testing.T) {
 	}
 	if _, err := browser.WaitForDownloadGUID(ctx, "g8", DownloadOptions{}); !errors.Is(err, ErrUnknownDownload) {
 		t.Fatalf("returned: err = %v, want ErrUnknownDownload", err)
+	}
+	if err := browser.DiscardDownload("g8"); !errors.Is(err, ErrUnknownDownload) {
+		t.Fatalf("discard after return: err = %v, want ErrUnknownDownload", err)
 	}
 }
