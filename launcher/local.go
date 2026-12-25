@@ -29,7 +29,8 @@ const (
 )
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
-// endpoint. CommandContext and LookPath are optional test seams.
+// endpoint. CommandContext and LookPath are optional test seams. The context
+// passed to CommandContext is never canceled, so it cannot end the browser.
 type Local struct {
 	CommandContext func(context.Context, string, ...string) *exec.Cmd
 	LookPath       func(string) (string, error)
@@ -85,11 +86,21 @@ func (p *Process) UserDataDir() string {
 	return p.userDataDir
 }
 
-// Wait waits for the browser process to exit.
+// Wait waits for the browser process to exit, then removes a temporary profile.
 func (p *Process) Wait() error {
 	if p == nil || p.cmd == nil {
 		return nil
 	}
+	err := p.reap()
+	if p.temporary {
+		// Close removes it again and reports the error if this failed.
+		_ = removeProfile(p.userDataDir)
+	}
+	return err
+}
+
+// reap waits for the process itself and records that it has exited.
+func (p *Process) reap() error {
 	p.waitOnce.Do(func() {
 		p.waitErr = p.cmd.Wait()
 		close(p.exited)
@@ -118,7 +129,7 @@ func (p *Process) Close() error {
 				}
 			}
 		}
-		if err := p.Wait(); err != nil && !isExpectedProcessExit(err) && closeErr == nil {
+		if err := p.reap(); err != nil && !isExpectedProcessExit(err) && closeErr == nil {
 			closeErr = fmt.Errorf("wait for browser process: %w", err)
 		}
 	}
@@ -197,6 +208,10 @@ func (p *Process) askToClose() bool {
 }
 
 // Launch starts a browser and waits until its CDP discovery endpoint is ready.
+//
+// ctx bounds startup only: canceling it after Launch returns leaves the browser
+// running. End the browser with [Process.Close]. A temporary profile is also
+// removed if the browser exits on its own while this program keeps running.
 func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if err := validateAdditionalArgs(opts.Args); err != nil {
 		return nil, err
@@ -216,12 +231,17 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		}
 	}
 
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		cleanup()
+		return nil, fmt.Errorf("start browser process: %w", ctxErr)
+	}
+
 	args := launchArgs(profileDir, opts)
 	commandContext := l.CommandContext
 	if commandContext == nil {
 		commandContext = exec.CommandContext
 	}
-	cmd := commandContext(ctx, executable, args...)
+	cmd := commandContext(context.WithoutCancel(ctx), executable, args...)
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
 	if startErr := cmd.Start(); startErr != nil {
@@ -230,8 +250,9 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	}
 
 	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{})}
-	// Notice an exit even when nobody is waiting, so Close knows about it.
-	go func() { _ = process.Wait() }()
+	// Notice an exit even when nobody is waiting, so Close knows about it. The
+	// profile stays until startup ends: a wrapper may exit before its browser.
+	go func() { _ = process.reap() }()
 	timeout := opts.StartupTimeout
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
@@ -246,6 +267,10 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		return nil, err
 	}
 	process.remoteURL = remoteURL
+	if temporary {
+		// Remove the profile after an exit that nobody else is waiting for.
+		go func() { _ = process.Wait() }()
+	}
 	return process, nil
 }
 
