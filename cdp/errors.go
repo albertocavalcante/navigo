@@ -10,7 +10,8 @@ import (
 
 // ErrStaleReference is matched by errors.Is when the node, object or execution
 // context a command referred to is gone, usually because a navigation or reload
-// replaced the document.
+// replaced the document. It does not cover every outdated reference, and the
+// command may already have had effects.
 var ErrStaleReference = errors.New("stale reference")
 
 // staleReferenceMessages are what Chrome says about a gone reference. Their

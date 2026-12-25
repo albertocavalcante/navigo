@@ -114,6 +114,20 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 // ErrStaleReference is matched with errors.Is when a call failed because what
 // it referred to is gone, usually because a navigation or reload replaced the
 // document. Elements and handles of that document stay unusable; query again.
+//
+// A match does not mean that nothing happened: a script that reloads the page,
+// run with [Page.Evaluate], can report it after taking effect. Repeat a call
+// only when doing its work twice is safe.
+//
+// Not every use of something outdated matches:
+//
+//   - A handle of an old document passed to [Page.CallFunction] or
+//     [Page.CallFunctionHandle] fails with "Argument should belong to the same
+//     JavaScript world as target object". Chrome says the same about a live
+//     handle of another frame.
+//   - [Element.Click], [Element.ScrollIntoView] and [Element.Screenshot] on a
+//     node removed from a document that is still in place fail with "Node is
+//     detached from document".
 var ErrStaleReference = cdp.ErrStaleReference
 
 func isDocumentReplaced(err error) bool {
