@@ -11,7 +11,7 @@ import (
 // Element is a node found in the page. Its methods fail once a navigation or
 // reload replaces the page's document, and after Release. A node removed from
 // its document, or left behind when only its iframe navigates, can still be
-// read and changed, but takes no input.
+// read and changed, but takes no input. A removed file field still takes files.
 type Element struct {
 	page          *Page
 	handle        *Handle

@@ -103,6 +103,23 @@ case err != nil:
 fmt.Println(dl.Path, dl.Size, dl.SHA256)
 ```
 
+## File fields
+
+`Element.SetFiles` selects files in a file field, hidden or not. When only a
+button is in reach, `Page.WaitForFileChooser` clicks it and returns the field
+the dialog was for, without showing a native dialog.
+
+```go
+ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+defer cancel()
+field, err := page.WaitForFileChooser(ctx, func() error { return button.Click(ctx) })
+if err != nil { /* ... */ }
+defer field.Release(ctx)
+err = field.SetFiles(ctx, "report.pdf")
+```
+
+The browser reads the paths itself, so it must share this process's file system.
+
 ## Sign-in detection
 
 `SignInDetector` classifies a URL (or title) as a sign-in page using whole path
