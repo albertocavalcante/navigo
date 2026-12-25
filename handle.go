@@ -40,7 +40,8 @@ func (h *Handle) Release(ctx context.Context) error {
 	objectID := h.object.ObjectID
 	h.mu.Unlock()
 
-	if err := cdpruntime.ReleaseObject(objectID).Do(ctx, h.page.session); err != nil {
+	// The browser has already dropped the object of a stale handle.
+	if err := cdpruntime.ReleaseObject(objectID).Do(ctx, h.page.session); err != nil && !isDocumentReplaced(err) {
 		return fmt.Errorf("release handle: %w", err)
 	}
 

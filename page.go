@@ -19,7 +19,7 @@ import (
 
 // errNoMainWorldContext reports that the main frame has no execution context
 // yet, as happens between the old document's teardown and the new one.
-var errNoMainWorldContext = errors.New("call page function: no main-world execution context recorded")
+var errNoMainWorldContext = fmt.Errorf("call page function: no main-world execution context recorded: %w", ErrStaleReference)
 
 type Page struct {
 	browser   *Browser
@@ -438,6 +438,7 @@ func (p *Page) QuerySelectorAll(ctx context.Context, selector string) ([]*Elemen
 	for _, nodeID := range result.NodeIDs {
 		element, resolveErr := p.resolveNodeIDToElement(ctx, nodeID)
 		if resolveErr != nil {
+			releaseElements(ctx, elements)
 			return nil, resolveErr
 		}
 		if element != nil {
@@ -1041,6 +1042,11 @@ func (p *Page) resolveBackendNodeIDToElement(ctx context.Context, backendNodeID 
 		Do(ctx, p.session)
 	if err != nil {
 		return nil, fmt.Errorf("resolve backend node: %w", err)
+	}
+
+	// Chrome answers without an object for a node of an earlier document.
+	if resolveResult.Object.ObjectID == "" {
+		return nil, fmt.Errorf("resolve backend node: node is not in the current document: %w", ErrStaleReference)
 	}
 
 	handle, err := newHandle(p, runtimeObjectFromDOM(resolveResult.Object), "resolve backend node")

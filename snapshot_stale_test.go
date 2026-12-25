@@ -2,6 +2,7 @@ package navigo
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestSnapshotRefIsRefusedAfterNavigation(t *testing.T) {
 		replyRelease,
 	})
 
-	if err := <-clicked; err == nil || !strings.Contains(err.Error(), "navigated since the snapshot") {
+	if err := <-clicked; !errors.Is(err, ErrStaleReference) || !strings.Contains(err.Error(), "navigated since the snapshot") {
 		t.Fatalf("Click() error = %v", err)
 	}
 }

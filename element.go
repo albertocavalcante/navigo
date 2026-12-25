@@ -2,7 +2,6 @@ package navigo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -72,7 +71,7 @@ func (e *Element) withNodeID(ctx context.Context, use func(cdpdom.NodeID) error)
 		return err
 	}
 	if result.NodeID == 0 {
-		return errors.New("element is no longer in the page's document")
+		return fmt.Errorf("element is no longer in the page's document: %w", ErrStaleReference)
 	}
 
 	return use(result.NodeID)
@@ -421,6 +420,7 @@ func (e *Element) QuerySelectorAll(ctx context.Context, selector string) ([]*Ele
 		for _, childID := range result.NodeIDs {
 			element, err := e.page.resolveNodeIDToElement(ctx, childID)
 			if err != nil {
+				releaseElements(ctx, elements)
 				return err
 			}
 			elements = append(elements, element)

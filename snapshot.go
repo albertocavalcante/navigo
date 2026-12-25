@@ -2,7 +2,6 @@ package navigo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -328,7 +327,7 @@ func (s *Snapshot) elementForRef(ctx context.Context, ref string) (*Element, err
 	// if the document was still the snapshot's when Chrome looked it up.
 	loaderID, loaderErr := s.page.mainLoaderID(ctx)
 	if loaderErr == nil && loaderID != s.loaderID {
-		loaderErr = errors.New("the page has navigated since the snapshot; take a new one")
+		loaderErr = fmt.Errorf("the page has navigated since the snapshot; take a new one: %w", ErrStaleReference)
 	}
 	if loaderErr != nil {
 		if element != nil {
