@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -240,6 +241,96 @@ func removeAllEventually(dir string) error {
 			return err
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestLocalLaunchContextBoundsStartupOnly(t *testing.T) {
+	// helperCommandContext uses exec.CommandContext, like a caller's own seam might.
+	local := Local{CommandContext: helperCommandContext, PollInterval: time.Millisecond}
+	ctx, cancel := context.WithCancel(t.Context())
+	process, err := local.Launch(ctx, Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	cancel()
+	requireStillRunning(t, process)
+	if err := process.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, err := os.Stat(process.UserDataDir()); !os.IsNotExist(err) {
+		t.Fatalf("temporary profile still exists: %v", err)
+	}
+}
+
+func TestLocalLaunchCanceledContextStartsNothing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var started bool
+	local := Local{CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		started = true
+		return helperCommandContext(ctx, name, args...)
+	}}
+	_, err := local.Launch(ctx, Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Launch() error = %v, want context.Canceled", err)
+	}
+	if started {
+		t.Fatal("Launch() built a browser command for a canceled context")
+	}
+}
+
+func TestProcessExitOnItsOwnRemovesTemporaryProfile(t *testing.T) {
+	local := Local{CommandContext: helperCommandContext, PollInterval: time.Millisecond}
+	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	// Stands for a crash or a user quitting: neither Close nor Wait is called.
+	if err := process.cmd.Process.Kill(); err != nil {
+		t.Fatalf("Kill() error = %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(process.UserDataDir()); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = process.Close()
+			t.Fatal("temporary profile still exists after the browser exited")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := process.Close(); err != nil {
+		t.Fatalf("Close() after exit error = %v", err)
+	}
+}
+
+func TestLocalChromeOutlivesLaunchContext(t *testing.T) {
+	if os.Getenv("NAVIGO_TEST_CHROME") != "1" {
+		t.Skip("set NAVIGO_TEST_CHROME=1 to run against a local Chrome")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	process, err := Local{}.Launch(ctx, Options{Headless: true})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	cancel()
+	requireStillRunning(t, process)
+	if err := process.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
+	}
+}
+
+// requireStillRunning fails if the browser exits shortly after this call.
+func requireStillRunning(t *testing.T, process *Process) {
+	t.Helper()
+	exited := make(chan error, 1)
+	go func() { exited <- process.Wait() }()
+	select {
+	case err := <-exited:
+		_ = process.Close()
+		t.Fatalf("browser exited after the launch context was canceled: %v", err)
+	case <-time.After(time.Second):
 	}
 }
 
