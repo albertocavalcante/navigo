@@ -28,7 +28,7 @@ func TestWaitForDevToolsActivePortOutlastsSharingViolation(t *testing.T) {
 	released := make(chan error, 1)
 	time.AfterFunc(200*time.Millisecond, func() { released <- syscall.CloseHandle(handle) })
 
-	got, err := waitForDevToolsActivePort(t.Context(), file, 5*time.Second, time.Millisecond)
+	got, err := waitForDevToolsActivePort(t.Context(), file, nil, 5*time.Second, time.Millisecond)
 	if closeErr := <-released; closeErr != nil {
 		t.Fatalf("CloseHandle() error = %v", closeErr)
 	}

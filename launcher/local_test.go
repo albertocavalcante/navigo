@@ -619,7 +619,7 @@ func TestWaitForDevToolsActivePortOutlastsReadErrors(t *testing.T) {
 		}
 	})
 
-	got, err := waitForDevToolsActivePort(t.Context(), file, 5*time.Second, time.Millisecond)
+	got, err := waitForDevToolsActivePort(t.Context(), file, nil, 5*time.Second, time.Millisecond)
 	if replaceErr := <-replaced; replaceErr != nil {
 		t.Fatalf("replace directory: %v", replaceErr)
 	}
@@ -636,7 +636,7 @@ func TestWaitForDevToolsActivePortReportsLastReadError(t *testing.T) {
 	if err := os.Mkdir(file, 0o700); err != nil {
 		t.Fatalf("Mkdir() error = %v", err)
 	}
-	_, err := waitForDevToolsActivePort(t.Context(), file, 100*time.Millisecond, time.Millisecond)
+	_, err := waitForDevToolsActivePort(t.Context(), file, nil, 100*time.Millisecond, time.Millisecond)
 	var pathErr *os.PathError
 	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pathErr) {
 		t.Fatalf("waitForDevToolsActivePort() error = %v, want the deadline and the read error", err)

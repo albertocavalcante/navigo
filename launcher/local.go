@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -27,6 +28,8 @@ const (
 	closeRequestTimeout = 5 * time.Second
 	removeTimeout       = 5 * time.Second
 )
+
+var errEarlierEndpoint = errors.New("DevToolsActivePort is left from an earlier browser; the profile may be in use")
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
 // endpoint. CommandContext and LookPath are optional test seams. The context
@@ -62,6 +65,9 @@ type Process struct {
 	waitErr  error
 	// exited is closed once the browser has exited and been waited for.
 	exited chan struct{}
+	// earlierEndpoint is the DevToolsActivePort found before the browser
+	// started. It describes some other browser, never this one.
+	earlierEndpoint []byte
 }
 
 // ResolveExecutable returns the explicit or discovered Chrome/Chromium binary
@@ -183,7 +189,7 @@ func (p *Process) requestExit() error {
 // WebSocket path, so another browser that reused the port is never closed.
 func (p *Process) askToClose() bool {
 	data, err := os.ReadFile(filepath.Join(p.userDataDir, "DevToolsActivePort"))
-	if err != nil {
+	if err != nil || isEarlierEndpoint(data, p.earlierEndpoint) {
 		return false
 	}
 	remoteURL, err := parseDevToolsActivePort(data)
@@ -208,6 +214,10 @@ func (p *Process) askToClose() bool {
 }
 
 // Launch starts a browser and waits until its CDP discovery endpoint is ready.
+//
+// A DevToolsActivePort already in the profile is ignored, not removed, since
+// its browser may still be running. Launch then fails if the new browser hands
+// over to that one instead of starting.
 //
 // ctx bounds startup only: canceling it after Launch returns leaves the browser
 // running. End the browser with [Process.Close]. A temporary profile is also
@@ -241,6 +251,9 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if commandContext == nil {
 		commandContext = exec.CommandContext
 	}
+	portFile := filepath.Join(profileDir, "DevToolsActivePort")
+	// A missing or unreadable file leaves nothing to ignore.
+	earlierEndpoint, _ := os.ReadFile(portFile)
 	cmd := commandContext(context.WithoutCancel(ctx), executable, args...)
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
@@ -249,7 +262,7 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		return nil, fmt.Errorf("start browser process: %w", startErr)
 	}
 
-	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{})}
+	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{}), earlierEndpoint: earlierEndpoint}
 	// Notice an exit even when nobody is waiting, so Close knows about it. The
 	// profile stays until startup ends: a wrapper may exit before its browser.
 	go func() { _ = process.reap() }()
@@ -261,7 +274,7 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
-	remoteURL, err := waitForDevToolsActivePort(ctx, filepath.Join(profileDir, "DevToolsActivePort"), timeout, pollInterval)
+	remoteURL, err := waitForDevToolsActivePort(ctx, portFile, earlierEndpoint, timeout, pollInterval)
 	if err != nil {
 		_ = process.Close()
 		return nil, err
@@ -425,7 +438,7 @@ func validateAdditionalArgs(args []string) error {
 	return nil
 }
 
-func waitForDevToolsActivePort(ctx context.Context, file string, timeout, pollInterval time.Duration) (string, error) {
+func waitForDevToolsActivePort(ctx context.Context, file string, earlier []byte, timeout, pollInterval time.Duration) (string, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(pollInterval)
@@ -434,6 +447,8 @@ func waitForDevToolsActivePort(ctx context.Context, file string, timeout, pollIn
 	for {
 		data, err := os.ReadFile(file)
 		switch {
+		case err == nil && isEarlierEndpoint(data, earlier):
+			lastErr = errEarlierEndpoint
 		case err == nil:
 			remoteURL, parseErr := parseDevToolsActivePort(data)
 			if parseErr == nil {
@@ -455,6 +470,12 @@ func waitForDevToolsActivePort(ctx context.Context, file string, timeout, pollIn
 		case <-ticker.C:
 		}
 	}
+}
+
+// isEarlierEndpoint reports that the file still holds what it held before the
+// launch. Each browser start writes a new random WebSocket path.
+func isEarlierEndpoint(data, earlier []byte) bool {
+	return len(earlier) > 0 && bytes.Equal(data, earlier)
 }
 
 func parseDevToolsActivePort(data []byte) (string, error) {
