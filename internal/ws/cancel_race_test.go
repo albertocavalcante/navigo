@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,16 +23,48 @@ import (
 type lateWrite struct {
 	net.Conn
 
-	end atomic.Pointer[func()] // run by the next Write, once
+	end     atomic.Pointer[func()] // run by the next Write, once
+	bounded chan struct{}          // gets a value when a write deadline is set
+}
+
+func (l *lateWrite) SetWriteDeadline(d time.Time) error {
+	err := l.Conn.SetWriteDeadline(d)
+	if !d.IsZero() {
+		select {
+		case l.bounded <- struct{}{}:
+		default:
+		}
+	}
+
+	return err
 }
 
 func (l *lateWrite) Write(b []byte) (int, error) {
 	if end := l.end.Swap(nil); end != nil {
 		(*end)()
-		time.Sleep(20 * time.Millisecond)
+		<-l.bounded
 	}
 
 	return l.Conn.Write(b)
+}
+
+// endable is a context that reports its deadline as passed when the test says
+// so, however long the test takes to get there.
+type endable struct {
+	context.Context
+
+	done chan struct{}
+}
+
+func (e endable) Done() <-chan struct{} { return e.done }
+
+func (e endable) Err() error {
+	select {
+	case <-e.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
 
 // socketPair returns both ends of a TCP connection, optionally under TLS, with
@@ -108,11 +141,8 @@ func TestContextEndingAsFrameIsWrittenKeepsConn(t *testing.T) {
 			return ctx, cancel
 		}},
 		{"deadline", func(parent context.Context) (context.Context, func()) {
-			ctx, cancel := context.WithTimeout(parent, 50*time.Millisecond)
-			return ctx, func() {
-				<-ctx.Done()
-				cancel()
-			}
+			ctx := endable{Context: parent, done: make(chan struct{})}
+			return ctx, func() { close(ctx.done) }
 		}},
 	}
 
@@ -126,13 +156,14 @@ func TestContextEndingAsFrameIsWrittenKeepsConn(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 
-				late := &lateWrite{}
+				late := &lateWrite{bounded: make(chan struct{}, 1)}
 				client, peer := socketPair(t, secure, func(raw net.Conn) net.Conn {
 					late.Conn = raw
 					return late
 				})
 				go func() { _, _ = io.Copy(io.Discard, peer) }()
 				conn := newConn(client, bufio.NewReader(client), defaultLimits())
+				conn.writeGrace = time.Minute // the peer is healthy, however slow the host
 
 				ctx, end := tt.make(t.Context())
 				late.end.Store(&end)
@@ -155,6 +186,7 @@ func TestShortTimeoutStormKeepsConn(t *testing.T) {
 		client, peer := socketPair(t, secure, func(raw net.Conn) net.Conn { return raw })
 		go func() { _, _ = io.Copy(io.Discard, peer) }()
 		conn := newConn(client, bufio.NewReader(client), defaultLimits())
+		conn.writeGrace = time.Minute
 
 		var wg sync.WaitGroup
 		for range 16 {
@@ -178,26 +210,71 @@ func TestShortTimeoutStormKeepsConn(t *testing.T) {
 	}
 }
 
+// entering announces each write before making it.
+type entering struct {
+	net.Conn
+
+	entered chan struct{}
+}
+
+func (e *entering) Write(b []byte) (int, error) {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
+
+	return e.Conn.Write(b)
+}
+
+// cancelOnceWriting sends data and cancels the Send once its write has started.
+func cancelOnceWriting(t *testing.T, conn *Conn, entered <-chan struct{}, data []byte) error {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	sent := async(func() error { return conn.Send(ctx, data) })
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Send never wrote")
+	}
+	cancel()
+
+	return within(t, "Send", sent)
+}
+
 // With nothing of the frame on a plain socket, the stream is intact, however
-// long the peer stays away.
+// long the peer stays away. Windows cannot tell, so there the connection goes.
 func TestSendWithNothingWrittenKeepsConn(t *testing.T) {
 	t.Parallel()
 
-	conn, server := pipeConn(t)
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	writes := &entering{Conn: client, entered: make(chan struct{}, 1)}
+	conn := newConn(writes, bufio.NewReader(client), defaultLimits())
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	err := within(t, "Send", async(func() error { return conn.Send(ctx, []byte("x")) }))
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Send() error = %v, want context.DeadlineExceeded", err)
-	}
+	first := cancelOnceWriting(t, conn, writes.entered, []byte("x"))
 
 	go func() { _, _ = io.Copy(io.Discard, server) }()
+	next := within(t, "next Send", async(func() error { return conn.Send(context.Background(), []byte("y")) }))
 
-	next := async(func() error { return conn.Send(context.Background(), []byte("y")) })
-	if err := within(t, "next Send", next); err != nil {
-		t.Fatalf("next Send() error = %v, want a usable connection", err)
+	if runtime.GOOS == "windows" {
+		if !errors.Is(first, os.ErrDeadlineExceeded) || next == nil || next.Error() != first.Error() {
+			t.Fatalf("Send() errors = %v then %v, want the connection closed", first, next)
+		}
+
+		return
+	}
+
+	if !errors.Is(first, context.Canceled) {
+		t.Errorf("Send() error = %v, want context.Canceled", first)
+	}
+	if next != nil {
+		t.Fatalf("next Send() error = %v, want a usable connection", next)
 	}
 }
 
@@ -207,6 +284,7 @@ type stall struct {
 
 	stalled atomic.Bool
 	closed  atomic.Bool
+	entered chan struct{} // gets a value once a stalled write waits
 
 	mu       sync.Mutex
 	deadline time.Time
@@ -231,6 +309,11 @@ func (s *stall) Write(b []byte) (int, error) {
 		return s.Conn.Write(b)
 	}
 
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+
 	for {
 		s.mu.Lock()
 		d := s.deadline
@@ -252,7 +335,7 @@ func (s *stall) Write(b []byte) (int, error) {
 func TestSendTimeoutOverTLSWithNothingWrittenClosesConn(t *testing.T) {
 	t.Parallel()
 
-	gate := &stall{}
+	gate := &stall{entered: make(chan struct{}, 1)}
 
 	client, _ := socketPair(t, true, func(raw net.Conn) net.Conn {
 		gate.Conn = raw
@@ -261,10 +344,7 @@ func TestSendTimeoutOverTLSWithNothingWrittenClosesConn(t *testing.T) {
 	conn := newConn(client, bufio.NewReader(client), defaultLimits())
 	gate.stalled.Store(true)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	first := within(t, "Send", async(func() error { return conn.Send(ctx, []byte("x")) }))
+	first := cancelOnceWriting(t, conn, gate.entered, []byte("x"))
 	if !errors.Is(first, os.ErrDeadlineExceeded) {
 		t.Fatalf("Send() error = %v, want a write timeout", first)
 	}

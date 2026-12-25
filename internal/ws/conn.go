@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +21,8 @@ type Conn struct {
 	conn   net.Conn
 	reader *bufio.Reader
 	limits limits
+
+	writeGrace time.Duration // writeGrace, unless a test changes it
 
 	// writeLock holds one token while a frame is being written. It is a channel
 	// so that waiting for it can end with a context. The write deadline belongs
@@ -36,6 +39,10 @@ type Conn struct {
 // context has ended. A healthy peer takes a frame well within it, so ending a
 // context costs the connection only when the peer is not keeping up.
 const writeGrace = 100 * time.Millisecond
+
+// writeCountTrusted says whether a write that times out reports what it sent.
+// Winsock reports nothing for a canceled send whose data may still go out.
+const writeCountTrusted = runtime.GOOS != "windows"
 
 // closeWriteBudget bounds how long a close frame may take to write or to wait
 // for a concurrent writer.
@@ -55,7 +62,13 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Conn, error) {
 }
 
 func newConn(conn net.Conn, reader *bufio.Reader, lim limits) *Conn {
-	return &Conn{conn: conn, reader: reader, limits: lim, writeLock: make(chan struct{}, 1)}
+	return &Conn{
+		conn:       conn,
+		reader:     reader,
+		limits:     lim,
+		writeGrace: writeGrace,
+		writeLock:  make(chan struct{}, 1),
+	}
 }
 
 // Send writes data as one text message. If ctx ends before the frame is
@@ -63,7 +76,8 @@ func newConn(conn net.Conn, reader *bufio.Reader, lim limits) *Conn {
 // writeGrace to finish, and Send then returns nil. A failed write closes the
 // connection, because part of the frame may already be on the wire, and every
 // later Send and Read returns that failure. The exception is a plain socket
-// that took nothing before ctx ended the wait: it returns ctx's error.
+// outside Windows that took nothing before ctx ended the wait: it returns ctx's
+// error.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
 	if err := c.writeFrame(ctx, opcodeText, data); err != nil {
 		return fmt.Errorf("send websocket frame: %w", err)
@@ -100,7 +114,7 @@ func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) erro
 		return err
 	}
 
-	restoreDeadline := boundWrite(ctx, c.conn)
+	restoreDeadline := boundWrite(ctx, c.conn, c.writeGrace)
 	defer restoreDeadline()
 
 	written, err := writeFrameBytes(c.conn, out)
@@ -111,22 +125,22 @@ func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) erro
 	// Over TLS the count says nothing: a record can leave in part and report
 	// zero, and no write succeeds after one that timed out.
 	_, secure := c.conn.(*tls.Conn)
-	if !secure && written == 0 && errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() != nil {
+	if writeCountTrusted && !secure && written == 0 && errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() != nil {
 		return ctx.Err()
 	}
 
 	return c.fail(err)
 }
 
-// boundWrite gives a write on conn writeGrace to finish once ctx ends. The
+// boundWrite gives a write on conn the grace to finish once ctx ends. The
 // deadline of ctx is deliberately not set on the socket: it could pass just
 // before a write that would have succeeded. The returned func clears the bound.
-func boundWrite(ctx context.Context, conn net.Conn) func() {
+func boundWrite(ctx context.Context, conn net.Conn, grace time.Duration) func() {
 	bounded := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(bounded)
 
-		_ = conn.SetWriteDeadline(time.Now().Add(writeGrace))
+		_ = conn.SetWriteDeadline(time.Now().Add(grace))
 	})
 
 	return func() {
