@@ -318,6 +318,93 @@ func TestCancelledSendsLeaveAHealthyConnectionOpen(t *testing.T) {
 	}
 }
 
+// A context that ends while a large message is going into the pipe must not
+// cost a connection whose peer is still reading.
+func TestContextEndingMidWriteLeavesASlowPeerConnected(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{name: "cancel", ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(20*time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+		{name: "deadline", ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, 20*time.Millisecond)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, fromConn, _ := newTestConn(t, 0)
+			large := bytes.Repeat([]byte("a"), 1<<20)
+
+			received := make(chan []byte, 1)
+			go func() {
+				var all []byte
+				chunk := make([]byte, 16<<10)
+				for !bytes.HasSuffix(all, []byte("next\x00")) {
+					n, err := fromConn.Read(chunk)
+					if err != nil {
+						break
+					}
+					all = append(all, chunk[:n]...)
+					time.Sleep(2 * time.Millisecond) // over 100ms for the message
+				}
+				received <- all
+			}()
+
+			ctx, cancel := tc.ctx(t.Context())
+			defer cancel()
+			if err := conn.Send(ctx, large); err != nil {
+				t.Fatalf("Send() error = %v, want the message written", err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("the write ended before its context, so nothing was tested")
+			}
+			if err := conn.Send(testContext(t), []byte("next")); err != nil {
+				t.Fatalf("next Send() error = %v", err)
+			}
+			want := append(bytes.Clone(large), "\x00next\x00"...)
+			if got := <-received; !bytes.Equal(got, want) {
+				t.Fatalf("peer received %d bytes, want %d in two whole messages", len(got), len(want))
+			}
+		})
+	}
+}
+
+// With the pipe already full nothing of the message gets in, so the stream is
+// intact however long the peer stays away.
+func TestSendThatWritesNothingLeavesTheConnectionOpen(t *testing.T) {
+	conn, fromConn, _ := newTestConn(t, 0)
+	if err := conn.out.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("SetWriteDeadline() error = %v", err)
+	}
+	filled, err := conn.out.Write(make([]byte, 8<<20))
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("filling the pipe: %v", err)
+	}
+	if err := conn.out.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("SetWriteDeadline() error = %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := conn.Send(ctx, []byte("no")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send() error = %v, want context.DeadlineExceeded", err)
+	}
+
+	reader := bufio.NewReader(fromConn)
+	if _, err := reader.Discard(filled); err != nil {
+		t.Fatalf("Discard() error = %v", err)
+	}
+	if err := conn.Send(testContext(t), []byte("yes")); err != nil {
+		t.Fatalf("next Send() error = %v", err)
+	}
+	if got, err := reader.ReadString(0); err != nil || got != "yes\x00" {
+		t.Fatalf("peer read (%q, %v), want only yes", got, err)
+	}
+}
+
 // A sender waiting for another to finish must still notice its context.
 func TestQueuedSendHonoursContext(t *testing.T) {
 	conn, _, _ := newTestConn(t, 0)

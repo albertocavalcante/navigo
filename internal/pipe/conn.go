@@ -20,6 +20,11 @@ const DefaultMaxMessageSize = 64 << 20
 
 const readBufferSize = 64 << 10
 
+// writeGrace is how long a write already started may still take once its
+// context has ended. It is generous because a closed pipe cannot be reopened,
+// and closing it ends the browser.
+const writeGrace = time.Second
+
 var (
 	// ErrMessageTooLarge reports a message above the size limit.
 	ErrMessageTooLarge = errors.New("CDP pipe message exceeds size limit")
@@ -71,9 +76,12 @@ func New(in, out *os.File, maxMessage int64) (*Conn, error) {
 }
 
 // Send writes data as one message. A message that is refused, or a ctx that
-// ends before any of it is written, leaves the connection usable. Any other
-// failed write closes it, because part of the message may be in the pipe, and
-// every later Send and Read returns that failure.
+// ends before the write starts, leaves the connection usable. A message being
+// written when ctx ends has writeGrace to finish, and Send then returns nil. If
+// the grace runs out with nothing written, Send returns ctx's error and the
+// connection stays usable. Any other failed write closes it, because part of
+// the message may be in the pipe, and every later Send and Read returns that
+// failure.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
 	if int64(len(data)) > c.maxMessage {
 		return fmt.Errorf("send CDP pipe message: %w (limit %d bytes)", ErrMessageTooLarge, c.maxMessage)
@@ -100,7 +108,7 @@ func (c *Conn) Send(ctx context.Context, data []byte) error {
 	// without its NUL.
 	message := append(append(make([]byte, 0, len(data)+1), data...), 0)
 
-	defer interrupt(ctx, c.out.SetWriteDeadline)()
+	defer interrupt(ctx, c.out.SetWriteDeadline, writeGrace)()
 
 	written, err := c.out.Write(message)
 	if err == nil {
@@ -132,7 +140,7 @@ func (c *Conn) Read(ctx context.Context) ([]byte, error) {
 		return nil, fmt.Errorf("read CDP pipe message: %w", err)
 	}
 
-	defer interrupt(ctx, c.in.SetReadDeadline)()
+	defer interrupt(ctx, c.in.SetReadDeadline, 0)()
 
 	for {
 		chunk, err := c.reader.ReadSlice(0)
@@ -219,13 +227,13 @@ func (c *Conn) closeFiles() error {
 	return c.closeErr
 }
 
-// interrupt ends a blocked call once ctx ends, by moving its deadline into the
-// past. The returned function must run when the call returns.
-func interrupt(ctx context.Context, setDeadline func(time.Time) error) func() {
+// interrupt ends a blocked call once ctx has ended and grace has passed, by
+// setting its deadline. The returned function must run when the call returns.
+func interrupt(ctx context.Context, setDeadline func(time.Time) error, grace time.Duration) func() {
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
-		_ = setDeadline(time.Unix(1, 0))
+		_ = setDeadline(time.Now().Add(grace))
 	})
 
 	return func() {
