@@ -250,7 +250,7 @@ func (b *Browser) DiscardDownload(guid string) error {
 
 	tracker.mu.Lock()
 	item, ok := tracker.items[guid]
-	if !ok {
+	if !ok || item.consumed {
 		tracker.mu.Unlock()
 		return fmt.Errorf("discard download %q: %w", guid, ErrUnknownDownload)
 	}
