@@ -2,6 +2,7 @@ package navigo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -17,6 +18,8 @@ type Snapshot struct {
 	byRef    map[string]*SnapshotNode
 	roots    []*SnapshotNode
 	markdown string
+	// loaderID names the document the refs belong to.
+	loaderID string
 
 	mu      sync.Mutex
 	updates <-chan struct{}
@@ -38,13 +41,34 @@ type SnapshotNode struct {
 	Children      []*SnapshotNode
 }
 
+// Snapshot reads the page's accessibility tree. Its refs can be acted on until
+// a navigation or reload replaces the document.
 func (p *Page) Snapshot(ctx context.Context) (*Snapshot, error) {
+	// Read before the tree, so a navigation in between makes the refs stale.
+	loaderID, err := p.mainLoaderID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot page accessibility tree: %w", err)
+	}
+
 	result, err := cdpaccessibility.GetFullAXTree().WithDepth(-1).Do(ctx, p.session)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot page accessibility tree: %w", err)
 	}
 
-	return newSnapshot(p, result.Nodes), nil
+	snapshot := newSnapshot(p, result.Nodes)
+	snapshot.loaderID = loaderID
+	return snapshot, nil
+}
+
+// mainLoaderID identifies the document the main frame shows now. It changes
+// with every navigation except those within a document.
+func (p *Page) mainLoaderID(ctx context.Context) (string, error) {
+	tree, err := p.GetFrameTree(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return string(tree.Frame.LoaderID), nil
 }
 
 func newSnapshot(page *Page, nodes []cdpaccessibility.AXNode) *Snapshot {
@@ -110,12 +134,18 @@ func (s *Snapshot) Refresh(ctx context.Context) error {
 		return fmt.Errorf("refresh snapshot: snapshot is not attached to a page")
 	}
 
+	loaderID, err := s.page.mainLoaderID(ctx)
+	if err != nil {
+		return fmt.Errorf("refresh snapshot: %w", err)
+	}
+
 	result, err := cdpaccessibility.GetFullAXTree().WithDepth(-1).Do(ctx, s.page.session)
 	if err != nil {
 		return fmt.Errorf("refresh snapshot: %w", err)
 	}
 
 	s.reset(result.Nodes)
+	s.loaderID = loaderID
 	return nil
 }
 
@@ -293,6 +323,20 @@ func (s *Snapshot) elementForRef(ctx context.Context, ref string) (*Element, err
 	}
 
 	element, err := s.page.resolveBackendNodeIDToElement(ctx, node.BackendNodeID)
+
+	// Checked after resolving: a backend node ID only means this ref's node
+	// if the document was still the snapshot's when Chrome looked it up.
+	loaderID, loaderErr := s.page.mainLoaderID(ctx)
+	if loaderErr == nil && loaderID != s.loaderID {
+		loaderErr = errors.New("the page has navigated since the snapshot; take a new one")
+	}
+	if loaderErr != nil {
+		if element != nil {
+			releaseElements(ctx, []*Element{element})
+		}
+		return nil, fmt.Errorf("snapshot action %q: %w", ref, loaderErr)
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("snapshot action %q: %w", ref, err)
 	}

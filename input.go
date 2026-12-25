@@ -9,8 +9,8 @@ import (
 	cdpinput "github.com/albertocavalcante/navigo/cdp/proto/input"
 )
 
-func clickPointForNode(ctx context.Context, caller cdpdom.Caller, nodeID cdpdom.NodeID) (float64, float64, error) {
-	quadsResult, err := cdpdom.GetContentQuads().WithNodeID(nodeID).Do(ctx, caller)
+func clickPointForNode(ctx context.Context, caller cdpdom.Caller, objectID cdpdom.RemoteObjectID) (float64, float64, error) {
+	quadsResult, err := cdpdom.GetContentQuads().WithObjectID(objectID).Do(ctx, caller)
 	if err != nil {
 		return 0, 0, fmt.Errorf("get content quads: %w", err)
 	}
@@ -19,7 +19,7 @@ func clickPointForNode(ctx context.Context, caller cdpdom.Caller, nodeID cdpdom.
 		return x, y, nil
 	}
 
-	boxModelResult, err := cdpdom.GetBoxModel().WithNodeID(nodeID).Do(ctx, caller)
+	boxModelResult, err := cdpdom.GetBoxModel().WithObjectID(objectID).Do(ctx, caller)
 	if err != nil {
 		return 0, 0, fmt.Errorf("get box model: %w", err)
 	}

@@ -77,7 +77,12 @@ func (e *Element) Screenshot(ctx context.Context, opts ...ScreenshotOption) ([]b
 		return nil, err
 	}
 
-	clip, err := screenshotClipForNode(ctx, e.page.session, e.nodeID)
+	objectID, err := e.objectID()
+	if err != nil {
+		return nil, fmt.Errorf("capture element screenshot: %w", err)
+	}
+
+	clip, err := screenshotClipForNode(ctx, e.page.session, objectID)
 	if err != nil {
 		return nil, fmt.Errorf("capture element screenshot: %w", err)
 	}
@@ -153,8 +158,8 @@ func screenshotFormatValue(format ScreenshotFormat) (cdppage.CaptureScreenshotPa
 	}
 }
 
-func screenshotClipForNode(ctx context.Context, caller cdpdom.Caller, nodeID cdpdom.NodeID) (*cdppage.Viewport, error) {
-	boxModelResult, err := cdpdom.GetBoxModel().WithNodeID(nodeID).Do(ctx, caller)
+func screenshotClipForNode(ctx context.Context, caller cdpdom.Caller, objectID cdpdom.RemoteObjectID) (*cdppage.Viewport, error) {
+	boxModelResult, err := cdpdom.GetBoxModel().WithObjectID(objectID).Do(ctx, caller)
 	if err != nil {
 		return nil, fmt.Errorf("get box model: %w", err)
 	}

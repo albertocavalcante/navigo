@@ -10,6 +10,7 @@ import (
 	"github.com/albertocavalcante/navigo/cdp"
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
 	cdppage "github.com/albertocavalcante/navigo/cdp/proto/page"
+	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
 )
 
 func TestPageScreenshot(t *testing.T) {
@@ -70,6 +71,7 @@ func TestElementScreenshot(t *testing.T) {
 	page := &Page{session: conn.RootSession()}
 	element := &Element{
 		page:   page,
+		handle: &Handle{page: page, object: cdpruntime.RemoteObject{ObjectID: "obj-node-1"}},
 		nodeID: 22,
 	}
 

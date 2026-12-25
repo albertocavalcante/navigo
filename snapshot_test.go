@@ -13,6 +13,12 @@ import (
 	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
 )
 
+func expectFrameTree(t *testing.T, transport *fakeTransport, id int) {
+	t.Helper()
+	reply := replyFrameTree("loader-a")
+	expectMethodAndReply(t, transport, id, reply.method, reply.result)
+}
+
 func TestPageSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -35,7 +41,8 @@ func TestPageSnapshot(t *testing.T) {
 		resultCh <- snapshot
 	}()
 
-	expectMethodAndReply(t, transport, 1, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 1)
+	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"Example"},"childIds":["ax-button"]},
 		{"nodeId":"ax-button","ignored":false,"role":{"type":"role","value":"button"},"name":{"type":"string","value":"Submit form"},"backendDOMNodeId":22,"properties":[{"name":"disabled","value":{"type":"boolean","value":true}}]}
 	]}`)
@@ -118,7 +125,8 @@ func TestSnapshotActions(t *testing.T) {
 		resultCh <- snapshot
 	}()
 
-	expectMethodAndReply(t, transport, 1, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 1)
+	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"Example"},"childIds":["ax-input"]},
 		{"nodeId":"ax-input","ignored":false,"role":{"type":"role","value":"textbox"},"name":{"type":"string","value":"Search"},"backendDOMNodeId":22}
 	]}`)
@@ -140,13 +148,14 @@ func TestSnapshotActions(t *testing.T) {
 		clickErrCh <- snapshot.Click(context.Background(), "r22")
 	}()
 
-	expectMethodAndReply(t, transport, 2, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
-	expectMethodAndReply(t, transport, 3, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-1"}}`)
-	expectMethodAndReply(t, transport, 4, cdpdom.CommandScrollIntoViewIfNeeded, `{}`)
-	expectMethodAndReply(t, transport, 5, cdpdom.CommandGetContentQuads, `{"quads":[[10,20,110,20,110,60,10,60]]}`)
-	expectMethodAndReply(t, transport, 6, cdpinput.CommandDispatchMouseEvent, `{}`)
-	expectMethodAndReply(t, transport, 7, cdpinput.CommandDispatchMouseEvent, `{}`)
+	expectMethodAndReply(t, transport, 3, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
+	expectMethodAndReply(t, transport, 4, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-1"}}`)
+	expectFrameTree(t, transport, 5)
+	expectMethodAndReply(t, transport, 6, cdpdom.CommandScrollIntoViewIfNeeded, `{}`)
+	expectMethodAndReply(t, transport, 7, cdpdom.CommandGetContentQuads, `{"quads":[[10,20,110,20,110,60,10,60]]}`)
 	expectMethodAndReply(t, transport, 8, cdpinput.CommandDispatchMouseEvent, `{}`)
+	expectMethodAndReply(t, transport, 9, cdpinput.CommandDispatchMouseEvent, `{}`)
+	expectMethodAndReply(t, transport, 10, cdpinput.CommandDispatchMouseEvent, `{}`)
 
 	select {
 	case err := <-clickErrCh:
@@ -162,10 +171,11 @@ func TestSnapshotActions(t *testing.T) {
 		typeErrCh <- snapshot.Type(context.Background(), "r22", "hello")
 	}()
 
-	expectMethodAndReply(t, transport, 9, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
-	expectMethodAndReply(t, transport, 10, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-2"}}`)
-	expectMethodAndReply(t, transport, 11, cdpdom.CommandFocus, `{}`)
-	expectMethodAndReply(t, transport, 12, cdpinput.CommandInsertText, `{}`)
+	expectMethodAndReply(t, transport, 11, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
+	expectMethodAndReply(t, transport, 12, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-2"}}`)
+	expectFrameTree(t, transport, 13)
+	expectMethodAndReply(t, transport, 14, cdpdom.CommandFocus, `{}`)
+	expectMethodAndReply(t, transport, 15, cdpinput.CommandInsertText, `{}`)
 
 	select {
 	case err := <-typeErrCh:
@@ -181,13 +191,14 @@ func TestSnapshotActions(t *testing.T) {
 		fillErrCh <- snapshot.Fill(context.Background(), "r22", "updated")
 	}()
 
-	expectMethodAndReply(t, transport, 13, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
-	expectMethodAndReply(t, transport, 14, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-3"}}`)
-	expectMethodAndReply(t, transport, 15, cdpdom.CommandFocus, `{}`)
-	expectMethodAndReply(t, transport, 16, cdpruntime.CommandCallFunctionOn, `{"result":{"type":"boolean","value":true}}`)
-	expectMethodAndReply(t, transport, 17, cdpinput.CommandDispatchKeyEvent, `{}`)
-	expectMethodAndReply(t, transport, 18, cdpinput.CommandDispatchKeyEvent, `{}`)
-	expectMethodAndReply(t, transport, 19, cdpinput.CommandInsertText, `{}`)
+	expectMethodAndReply(t, transport, 16, cdpdom.CommandDescribeNode, `{"node":{"nodeId":2,"backendNodeId":22,"nodeType":1,"nodeName":"INPUT","localName":"input","nodeValue":""}}`)
+	expectMethodAndReply(t, transport, 17, cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLInputElement","objectId":"obj-node-3"}}`)
+	expectFrameTree(t, transport, 18)
+	expectMethodAndReply(t, transport, 19, cdpdom.CommandFocus, `{}`)
+	expectMethodAndReply(t, transport, 20, cdpruntime.CommandCallFunctionOn, `{"result":{"type":"boolean","value":true}}`)
+	expectMethodAndReply(t, transport, 21, cdpinput.CommandDispatchKeyEvent, `{}`)
+	expectMethodAndReply(t, transport, 22, cdpinput.CommandDispatchKeyEvent, `{}`)
+	expectMethodAndReply(t, transport, 23, cdpinput.CommandInsertText, `{}`)
 
 	select {
 	case err := <-fillErrCh:
@@ -221,7 +232,8 @@ func TestSnapshotRefresh(t *testing.T) {
 		resultCh <- snapshot
 	}()
 
-	expectMethodAndReply(t, transport, 1, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 1)
+	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"Before"},"childIds":["ax-button"]},
 		{"nodeId":"ax-button","ignored":false,"role":{"type":"role","value":"button"},"name":{"type":"string","value":"Old"},"backendDOMNodeId":22}
 	]}`)
@@ -244,7 +256,8 @@ func TestSnapshotRefresh(t *testing.T) {
 		refreshErrCh <- snapshot.Refresh(context.Background())
 	}()
 
-	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 3)
+	expectMethodAndReply(t, transport, 4, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"After"},"childIds":["ax-textbox"]},
 		{"nodeId":"ax-textbox","ignored":false,"role":{"type":"role","value":"textbox"},"name":{"type":"string","value":"Search"},"backendDOMNodeId":44,"properties":[{"name":"readonly","value":{"type":"boolean","value":true}}]}
 	]}`)
@@ -306,7 +319,8 @@ func TestSnapshotWaitForUpdate(t *testing.T) {
 		resultCh <- snapshot
 	}()
 
-	expectMethodAndReply(t, transport, 1, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 1)
+	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"Before"}}
 	]}`)
 
@@ -332,7 +346,8 @@ func TestSnapshotWaitForUpdate(t *testing.T) {
 	}()
 
 	transport.reads <- []byte(`{"method":"Accessibility.nodesUpdated","params":{"nodes":[{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"Changed"}}]}}`)
-	expectMethodAndReply(t, transport, 2, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
+	expectFrameTree(t, transport, 3)
+	expectMethodAndReply(t, transport, 4, cdpaccessibility.CommandGetFullAXTree, `{"nodes":[
 		{"nodeId":"ax-root","ignored":false,"role":{"type":"role","value":"RootWebArea"},"name":{"type":"string","value":"After update"}}
 	]}`)
 
