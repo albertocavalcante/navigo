@@ -93,7 +93,7 @@ func TestProcessCloseWithLocalChrome(t *testing.T) {
 		{name: "endpoint unknown", unasked: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			process, err := Local{}.Launch(t.Context(), Options{ExecutablePath: localChrome(t), Headless: true})
+			process, err := Local{}.Launch(t.Context(), Options{Headless: true})
 			if err != nil {
 				t.Fatalf("Launch() error = %v", err)
 			}
@@ -199,7 +199,7 @@ func TestProcessCloseAgainLeavesNextChromeRunning(t *testing.T) {
 			t.Errorf("remove profile: %v", removeErr)
 		}
 	})
-	options := Options{ExecutablePath: localChrome(t), UserDataDir: profileDir, Headless: true}
+	options := Options{UserDataDir: profileDir, Headless: true}
 	first, err := Local{}.Launch(t.Context(), options)
 	if err != nil {
 		t.Fatalf("first Launch() error = %v", err)
@@ -243,16 +243,6 @@ func removeAllEventually(dir string) error {
 	}
 }
 
-// localChrome returns Chrome's default Windows path, which is not on PATH, and
-// defers to discovery elsewhere.
-func localChrome(t *testing.T) string {
-	t.Helper()
-	if runtime.GOOS != "windows" {
-		return ""
-	}
-	return filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe")
-}
-
 func TestLocalResolveExecutable(t *testing.T) {
 	local := Local{}
 	resolved, err := local.ResolveExecutable(os.Args[0])
@@ -262,6 +252,53 @@ func TestLocalResolveExecutable(t *testing.T) {
 	if resolved != os.Args[0] {
 		t.Fatalf("ResolveExecutable() = %q, want %q", resolved, os.Args[0])
 	}
+}
+
+func TestBrowserCandidatesWindows(t *testing.T) {
+	t.Setenv("ProgramFiles", `C:\Program Files`)
+	t.Setenv("ProgramFiles(x86)", `C:\Program Files (x86)`)
+	t.Setenv("LocalAppData", `C:\Users\me\AppData\Local`)
+	chrome := func(root string) string {
+		return filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe")
+	}
+	edge := func(root string) string {
+		return filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe")
+	}
+	want := []string{
+		chrome(`C:\Program Files`),
+		chrome(`C:\Program Files (x86)`),
+		chrome(`C:\Users\me\AppData\Local`),
+		edge(`C:\Program Files (x86)`),
+		edge(`C:\Program Files`),
+		"chrome.exe", "msedge.exe", "chromium.exe",
+	}
+	if got := browserCandidates("windows"); !slices.Equal(got, want) {
+		t.Fatalf("browserCandidates(windows) = %q, want %q", got, want)
+	}
+}
+
+func TestBrowserCandidatesWindowsWithoutEnvironment(t *testing.T) {
+	for _, name := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
+		t.Setenv(name, "")
+	}
+	// An unset variable must not turn into a path relative to the working directory.
+	want := []string{"chrome.exe", "msedge.exe", "chromium.exe"}
+	if got := browserCandidates("windows"); !slices.Equal(got, want) {
+		t.Fatalf("browserCandidates(windows) = %q, want %q", got, want)
+	}
+}
+
+// Proves discovery against a real installation, without any PATH entry.
+func TestResolveExecutableFindsInstalledBrowserOnWindows(t *testing.T) {
+	if runtime.GOOS != "windows" || os.Getenv("NAVIGO_TEST_CHROME") != "1" {
+		t.Skip("set NAVIGO_TEST_CHROME=1 on Windows with Chrome or Edge installed")
+	}
+	local := Local{LookPath: func(string) (string, error) { return "", exec.ErrNotFound }}
+	resolved, err := local.ResolveExecutable("")
+	if err != nil {
+		t.Fatalf("ResolveExecutable() error = %v", err)
+	}
+	t.Logf("found %s", resolved)
 }
 
 func TestParseDevToolsActivePort(t *testing.T) {
