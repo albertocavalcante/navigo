@@ -38,6 +38,9 @@ jobs:
       - name: go vet
         run: go vet ./...
 
+      - name: golangci-lint
+        run: go tool -modfile=tools.go.mod golangci-lint run
+
       - name: go test
         run: go test ./...
 

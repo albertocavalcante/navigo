@@ -164,7 +164,7 @@ func TestPageCookies(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func expectStorageSetCookies(t *testing.T, transport *fakeTransport, id int) {
