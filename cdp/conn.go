@@ -14,7 +14,9 @@ type Conn struct {
 
 	nextID atomic.Int64
 
-	writeMu sync.Mutex
+	// writeLock holds one token while a message is being sent. It is a channel
+	// so that waiting for it can end with a context.
+	writeLock chan struct{}
 
 	pendingMu sync.Mutex
 	pending   map[responseKey]chan response
@@ -47,6 +49,7 @@ type response struct {
 func NewConn(transport Transport) *Conn {
 	conn := &Conn{
 		transport: transport,
+		writeLock: make(chan struct{}, 1),
 		pending:   make(map[responseKey]chan response),
 		sessions:  make(map[string]*Session),
 	}
@@ -173,8 +176,12 @@ func (c *Conn) send(ctx context.Context, msg message) error {
 		return fmt.Errorf("marshal CDP message: %w", err)
 	}
 
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	select {
+	case c.writeLock <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("wait to send CDP message: %w", ctx.Err())
+	}
+	defer func() { <-c.writeLock }()
 
 	if err := c.transport.Send(ctx, payload); err != nil {
 		return fmt.Errorf("send CDP message: %w", err)
