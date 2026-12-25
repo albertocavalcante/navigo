@@ -58,9 +58,11 @@ type Options struct {
 	Headless       bool
 	// Guarded starts the browser the way navigo's Browser.Guard needs it: with
 	// what sends requests that cannot be stopped turned off. It uses the profile
-	// named Default in UserDataDir and changes it for good: speculative loading
-	// is turned off, and all service workers are removed. The profile must not be
-	// in use. It cannot be combined with Pipe, which takes only one connection.
+	// named Default in UserDataDir and changes it for good, even if the browser
+	// then does not start: speculative loading is turned off, and all service
+	// workers are removed, also those of extensions. The profile must not be in
+	// use or contain links in place of what is changed. It cannot be combined
+	// with Pipe, which takes only one connection.
 	Guarded        bool
 	Args           []string
 	StartupTimeout time.Duration

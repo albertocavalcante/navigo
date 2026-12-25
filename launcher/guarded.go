@@ -1,9 +1,11 @@
 package launcher
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -85,16 +87,57 @@ func guardedArgs(args []string) ([]string, error) {
 }
 
 // prepareGuardedProfile removes what makes a browser send requests that cannot
-// be stopped, and for which there is no switch.
+// be stopped, and for which there is no switch. It changes nothing unless it can
+// tell that all of it belongs to this profile, which is not in use.
 func prepareGuardedProfile(profileDir string) error {
 	if err := checkProfileUnused(profileDir); err != nil {
 		return err
 	}
-	if err := removeServiceWorkers(filepath.Join(profileDir, guardedProfile)); err != nil {
-		return err
+	root, err := os.OpenRoot(profileDir)
+	if err != nil {
+		return fmt.Errorf("open browser profile: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	workers := filepath.Join(guardedProfile, "Service Worker")
+	preferences := filepath.Join(guardedProfile, "Preferences")
+	for _, entry := range []struct {
+		name string
+		kind fs.FileMode
+	}{{guardedProfile, fs.ModeDir}, {workers, fs.ModeDir}, {preferences, 0}} {
+		if err := refuseLink(root, entry.name, entry.kind); err != nil {
+			return err
+		}
 	}
 
-	return turnOffSpeculation(filepath.Join(profileDir, guardedProfile, "Preferences"))
+	if err := turnOffSpeculation(root, preferences); err != nil {
+		return err
+	}
+	// Chrome does not ask about their updates, static routes and preloads.
+	for _, name := range []string{"Database", "ScriptCache"} {
+		if err := root.RemoveAll(filepath.Join(workers, name)); err != nil {
+			return fmt.Errorf("remove service workers: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// refuseLink fails if name exists and is not of that kind. A link could lead to
+// the profile of another browser. A junction on Windows is of neither kind.
+func refuseLink(root *os.Root, name string, kind fs.FileMode) error {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect browser profile: %w", err)
+	}
+	if info.Mode().Type() != kind {
+		return fmt.Errorf("browser profile: %q is a link or another special file, which Guarded does not follow", name)
+	}
+
+	return nil
 }
 
 // checkProfileUnused fails if a browser may be running with the profile, whose
@@ -134,21 +177,11 @@ func checkProfileUnused(profileDir string) error {
 	return nil
 }
 
-// removeServiceWorkers unregisters all service workers. Chrome does not ask
-// about their updates, static routes and navigation preloads.
-func removeServiceWorkers(dir string) error {
-	for _, name := range []string{"Database", "ScriptCache"} {
-		if err := os.RemoveAll(filepath.Join(dir, "Service Worker", name)); err != nil {
-			return fmt.Errorf("remove service workers: %w", err)
-		}
-	}
+func turnOffSpeculation(root *os.Root, file string) error {
+	const key, never = "network_prediction_options", "2"
 
-	return nil
-}
-
-func turnOffSpeculation(file string) error {
-	preferences := make(map[string]json.RawMessage)
-	data, err := os.ReadFile(file)
+	var preferences, network map[string]json.RawMessage
+	data, err := root.ReadFile(file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read browser preferences: %w", err)
 	}
@@ -157,14 +190,23 @@ func turnOffSpeculation(file string) error {
 			return fmt.Errorf("decode browser preferences: %w", err)
 		}
 	}
-
-	network := make(map[string]json.RawMessage)
 	if old, ok := preferences["net"]; ok {
 		if err = json.Unmarshal(old, &network); err != nil {
 			return fmt.Errorf("decode browser network preferences: %w", err)
 		}
 	}
-	network["network_prediction_options"] = json.RawMessage("2") // never
+	if string(network[key]) == never {
+		return nil
+	}
+
+	// Either is nil if it was missing or null.
+	if preferences == nil {
+		preferences = make(map[string]json.RawMessage)
+	}
+	if network == nil {
+		network = make(map[string]json.RawMessage)
+	}
+	network[key] = json.RawMessage(never)
 	if preferences["net"], err = json.Marshal(network); err != nil {
 		return fmt.Errorf("encode browser network preferences: %w", err)
 	}
@@ -172,11 +214,34 @@ func turnOffSpeculation(file string) error {
 		return fmt.Errorf("encode browser preferences: %w", err)
 	}
 
-	if err = os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+	if err = root.MkdirAll(filepath.Dir(file), 0o700); err != nil {
 		return fmt.Errorf("create browser profile: %w", err)
 	}
-	if err = os.WriteFile(file, data, 0o600); err != nil {
+	if err = replaceFile(root, file, data); err != nil {
 		return fmt.Errorf("write browser preferences: %w", err)
+	}
+
+	return nil
+}
+
+// replaceFile writes a new file and then gives it the name, so that a failure
+// leaves the old one as it was.
+func replaceFile(root *os.Root, name string, data []byte) error {
+	temporary := name + ".navigo-" + rand.Text()
+	file, err := root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	err = errors.Join(err, file.Close())
+	if err == nil {
+		err = root.Rename(temporary, name)
+	}
+	if err != nil {
+		return errors.Join(err, root.Remove(temporary))
 	}
 
 	return nil
