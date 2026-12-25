@@ -148,6 +148,10 @@ err = field.SetFiles(ctx, "report.pdf")
 
 The browser reads the paths itself, so it must share this process's file system.
 
+Avoid navigating the page during a wait. In headless Chrome, many waits that
+raced a navigation have left the browser no longer answering, with or without
+navigo ([#83](https://github.com/albertocavalcante/navigo/issues/83)).
+
 ## Sign-in detection
 
 `SignInDetector` classifies a URL (or title) as a sign-in page using whole path
