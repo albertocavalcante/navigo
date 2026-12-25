@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/albertocavalcante/navigo/cdp"
 )
 
 type WaitState string
@@ -41,6 +45,10 @@ func WithPollInterval(interval time.Duration) WaitOption {
 	}
 }
 
+// WaitForSelector polls until selector reaches the wanted state or ctx ends.
+// A poll that fails because the document was being replaced, by a navigation
+// or reload, is retried. Other failures, such as an invalid selector, are
+// returned at once.
 func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...WaitOption) (*Element, error) {
 	config := defaultWaitConfig()
 	for _, opt := range opts {
@@ -58,29 +66,62 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 	ticker := time.NewTicker(config.pollInterval)
 	defer ticker.Stop()
 
+	// retried is the latest poll's transient failure, reported if ctx ends.
+	var retried error
 	for {
 		element, err := p.QuerySelector(ctx, selector)
-		if err != nil {
+		if err == nil {
+			var ready bool
+			ready, err = elementMatchesWaitState(ctx, element, config.state)
+			if err == nil && ready {
+				return element, nil
+			}
+			if releaseErr := releaseTransientElement(ctx, element); releaseErr != nil {
+				return nil, fmt.Errorf("wait for selector %q: %w", selector, errors.Join(err, releaseErr))
+			}
+		}
+		if err != nil && !isDocumentReplaced(err) {
 			return nil, err
 		}
-
-		ready, waitErr := elementMatchesWaitState(ctx, element, config.state)
-		if waitErr != nil {
-			return nil, errors.Join(waitErr, releaseTransientElement(ctx, element))
-		}
-		if ready {
-			return element, nil
-		}
-		if err := releaseTransientElement(ctx, element); err != nil {
-			return nil, fmt.Errorf("wait for selector %q: %w", selector, err)
-		}
+		retried = err
 
 		select {
 		case <-ctx.Done():
+			if retried != nil {
+				return nil, fmt.Errorf("wait for selector %q: %w (last attempt: %w)", selector, ctx.Err(), retried)
+			}
 			return nil, fmt.Errorf("wait for selector %q: %w", selector, ctx.Err())
 		case <-ticker.C:
 		}
 	}
+}
+
+// documentReplacedMessages are the CDP errors Chrome returns for node IDs,
+// objects and execution contexts that belonged to a replaced document. Their
+// code, -32000, is shared with real failures, so only the text tells them apart.
+var documentReplacedMessages = []string{
+	"Could not find node with given id",
+	"No node with given id found",
+	"Node with given id does not belong to the document",
+	"Cannot find context with specified id",
+	"Could not find object with given id",
+	"Execution context was destroyed",
+	"Inspected target navigated or closed",
+}
+
+func isDocumentReplaced(err error) bool {
+	if errors.Is(err, errNoMainWorldContext) {
+		return true
+	}
+
+	var protocolErr *cdp.Error
+	if !errors.As(err, &protocolErr) || protocolErr.Code != -32000 {
+		return false
+	}
+
+	return slices.ContainsFunc(documentReplacedMessages, func(message string) bool {
+		return strings.Contains(protocolErr.Message, message)
+	})
 }
 
 func validateWaitState(state WaitState) error {
@@ -120,7 +161,8 @@ func releaseTransientElement(ctx context.Context, element *Element) error {
 		return nil
 	}
 
-	if err := element.Release(ctx); err != nil {
+	// A handle from a replaced document is already gone in the browser.
+	if err := element.Release(ctx); err != nil && !isDocumentReplaced(err) {
 		return fmt.Errorf("release transient element handle: %w", err)
 	}
 
