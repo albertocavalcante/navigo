@@ -289,7 +289,7 @@ func TestBrowserNewPageAndNavigate(t *testing.T) {
 	}()
 
 	expectMethodAndReplyWithSession(t, transport, 18, "session-1", cdpdom.CommandGetDocument, `{"root":{"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""}}`)
-	expectMethodAndReplyWithSession(t, transport, 19, "session-1", cdpdom.CommandPushNodesByBackendIDsToFrontend, `{"nodeIds":[2]}`)
+	expectMethodAndReplyWithSession(t, transport, 19, "session-1", cdpdom.CommandRequestNode, `{"nodeId":2}`)
 	expectMethodAndReplyWithSession(t, transport, 20, "session-1", cdpdom.CommandQuerySelector, `{"nodeId":3}`)
 	expectMethodAndReplyWithSession(t, transport, 21, "session-1", cdpdom.CommandDescribeNode, `{"node":{"nodeId":3,"backendNodeId":33,"nodeType":1,"nodeName":"SPAN","localName":"span","nodeValue":"","attributes":["class","child"]}}`)
 	expectMethodAndReplyWithSession(t, transport, 22, "session-1", cdpdom.CommandResolveNode, `{"object":{"type":"object","subtype":"node","className":"HTMLSpanElement","objectId":"obj-node-2","description":"span.child"}}`)
@@ -320,7 +320,7 @@ func TestBrowserNewPageAndNavigate(t *testing.T) {
 	}()
 
 	expectMethodAndReplyWithSession(t, transport, 23, "session-1", cdpdom.CommandGetDocument, `{"root":{"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""}}`)
-	expectMethodAndReplyWithSession(t, transport, 24, "session-1", cdpdom.CommandPushNodesByBackendIDsToFrontend, `{"nodeIds":[2]}`)
+	expectMethodAndReplyWithSession(t, transport, 24, "session-1", cdpdom.CommandRequestNode, `{"nodeId":2}`)
 	expectMethodAndReplyWithSession(t, transport, 25, "session-1", cdpdom.CommandGetAttributes, `{"attributes":["id","app","data-role","main"]}`)
 
 	select {
@@ -352,7 +352,7 @@ func TestBrowserNewPageAndNavigate(t *testing.T) {
 	}()
 
 	expectMethodAndReplyWithSession(t, transport, 26, "session-1", cdpdom.CommandGetDocument, `{"root":{"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""}}`)
-	expectMethodAndReplyWithSession(t, transport, 27, "session-1", cdpdom.CommandPushNodesByBackendIDsToFrontend, `{"nodeIds":[2]}`)
+	expectMethodAndReplyWithSession(t, transport, 27, "session-1", cdpdom.CommandRequestNode, `{"nodeId":2}`)
 	expectMethodAndReplyWithSession(t, transport, 28, "session-1", cdpdom.CommandGetAttributes, `{"attributes":["id","app","data-role","main"]}`)
 
 	select {
@@ -476,7 +476,7 @@ func TestBrowserNewPageAndNavigate(t *testing.T) {
 	}()
 
 	expectMethodAndReplyWithSession(t, transport, 34, "session-1", cdpdom.CommandGetDocument, `{"root":{"nodeId":1,"backendNodeId":1,"nodeType":9,"nodeName":"#document","localName":"","nodeValue":""}}`)
-	expectMethodAndReplyWithSession(t, transport, 35, "session-1", cdpdom.CommandPushNodesByBackendIDsToFrontend, `{"nodeIds":[2]}`)
+	expectMethodAndReplyWithSession(t, transport, 35, "session-1", cdpdom.CommandRequestNode, `{"nodeId":2}`)
 	expectMethodAndReplyWithSession(t, transport, 36, "session-1", cdpdom.CommandSetAttributeValue, `{}`)
 
 	select {

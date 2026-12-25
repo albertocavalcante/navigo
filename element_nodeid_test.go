@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
+	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
 )
 
 const nodeIDPage = `<div id="box"><input id="a" data-k="v"><span class="s">one</span><span class="s">two</span></div><input id="b">`
@@ -43,13 +44,13 @@ func TestElementNodeIDOperationsReportErrors(t *testing.T) {
 	t.Run("element gone from the document", func(t *testing.T) {
 		t.Parallel()
 		page, transport := newWaitTestPage(t)
-		element := &Element{page: page, backendNodeID: 22}
+		element := &Element{page: page, handle: &Handle{page: page, object: cdpruntime.RemoteObject{ObjectID: "obj-1"}}}
 		done := make(chan error, 1)
 		go func() {
 			_, err := element.Attributes(context.Background())
 			done <- err
 		}()
-		serveScript(t, transport, []scriptedReply{replyDocument, {method: cdpdom.CommandPushNodesByBackendIDsToFrontend, result: `{"nodeIds":[0]}`}})
+		serveScript(t, transport, []scriptedReply{replyDocument, {method: cdpdom.CommandRequestNode, result: `{"nodeId":0}`}})
 
 		if err := <-done; err == nil || !strings.Contains(err.Error(), "no longer in the page's document") {
 			t.Fatalf("Attributes() error = %v", err)

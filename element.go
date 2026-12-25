@@ -8,6 +8,9 @@ import (
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
 )
 
+// Element is a node of one document. Its methods fail once that document is
+// replaced by a navigation or reload, and after Release. A node removed from
+// its document can still be read and changed, but takes no input.
 type Element struct {
 	page          *Page
 	handle        *Handle
@@ -34,9 +37,23 @@ func (e *Element) Release(ctx context.Context) error {
 	return e.handle.Release(ctx)
 }
 
+// objectID is how element methods name their node to CDP. The object belongs to
+// the element's document, so Chrome refuses it once that document is replaced,
+// within the same command that would act on it. A backend node ID would still
+// reach the old node, and input computed from it would land on the new page.
+func (e *Element) objectID() (cdpdom.RemoteObjectID, error) {
+	objectID, err := e.handle.ensureUsable()
+	return cdpdom.RemoteObjectID(objectID), err
+}
+
 // withNodeID runs use with a current node ID for the element, for the CDP
 // methods that accept no other reference.
 func (e *Element) withNodeID(ctx context.Context, use func(cdpdom.NodeID) error) error {
+	objectID, err := e.objectID()
+	if err != nil {
+		return err
+	}
+
 	unlock, err := e.page.lockNodeIDs(ctx)
 	if err != nil {
 		return err
@@ -48,15 +65,15 @@ func (e *Element) withNodeID(ctx context.Context, use func(cdpdom.NodeID) error)
 		return err
 	}
 
-	result, err := cdpdom.PushNodesByBackendIDsToFrontend([]cdpdom.BackendNodeID{e.backendNodeID}).Do(ctx, e.page.session)
+	result, err := cdpdom.RequestNode(objectID).Do(ctx, e.page.session)
 	if err != nil {
 		return err
 	}
-	if len(result.NodeIDs) != 1 || result.NodeIDs[0] == 0 {
+	if result.NodeID == 0 {
 		return errors.New("element is no longer in the page's document")
 	}
 
-	return use(result.NodeIDs[0])
+	return use(result.NodeID)
 }
 
 func (e *Element) Attributes(ctx context.Context) (map[string]string, error) {
@@ -88,7 +105,12 @@ func (e *Element) Attribute(ctx context.Context, name string) (string, bool, err
 }
 
 func (e *Element) Describe(ctx context.Context) (*cdpdom.Node, error) {
-	result, err := cdpdom.DescribeNode().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session)
+	objectID, err := e.objectID()
+	if err != nil {
+		return nil, fmt.Errorf("describe element: %w", err)
+	}
+
+	result, err := cdpdom.DescribeNode().WithObjectID(objectID).Do(ctx, e.page.session)
 	if err != nil {
 		return nil, fmt.Errorf("describe element: %w", err)
 	}
@@ -97,7 +119,12 @@ func (e *Element) Describe(ctx context.Context) (*cdpdom.Node, error) {
 }
 
 func (e *Element) OuterHTML(ctx context.Context) (string, error) {
-	result, err := cdpdom.GetOuterHTML().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session)
+	objectID, err := e.objectID()
+	if err != nil {
+		return "", fmt.Errorf("get element outer HTML: %w", err)
+	}
+
+	result, err := cdpdom.GetOuterHTML().WithObjectID(objectID).Do(ctx, e.page.session)
 	if err != nil {
 		return "", fmt.Errorf("get element outer HTML: %w", err)
 	}
@@ -221,7 +248,12 @@ func (e *Element) SetAttribute(ctx context.Context, name string, value string) e
 }
 
 func (e *Element) Focus(ctx context.Context) error {
-	if err := cdpdom.Focus().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session); err != nil {
+	objectID, err := e.objectID()
+	if err != nil {
+		return fmt.Errorf("focus element: %w", err)
+	}
+
+	if err := cdpdom.Focus().WithObjectID(objectID).Do(ctx, e.page.session); err != nil {
 		return fmt.Errorf("focus element: %w", err)
 	}
 
@@ -229,19 +261,32 @@ func (e *Element) Focus(ctx context.Context) error {
 }
 
 func (e *Element) ScrollIntoView(ctx context.Context) error {
-	if err := cdpdom.ScrollIntoViewIfNeeded().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session); err != nil {
+	objectID, err := e.objectID()
+	if err != nil {
+		return fmt.Errorf("scroll element into view: %w", err)
+	}
+
+	if err := cdpdom.ScrollIntoViewIfNeeded().WithObjectID(objectID).Do(ctx, e.page.session); err != nil {
 		return fmt.Errorf("scroll element into view: %w", err)
 	}
 
 	return nil
 }
 
+// Click scrolls the element into view and clicks its center. The click itself
+// goes to that point of the page, so a navigation that commits between reading
+// the position and dispatching the click sends it to the new document.
 func (e *Element) Click(ctx context.Context) error {
 	if err := e.ScrollIntoView(ctx); err != nil {
 		return err
 	}
 
-	x, y, err := clickPointForNode(ctx, e.page.session, e.backendNodeID)
+	objectID, err := e.objectID()
+	if err != nil {
+		return fmt.Errorf("click element: %w", err)
+	}
+
+	x, y, err := clickPointForNode(ctx, e.page.session, objectID)
 	if err != nil {
 		return fmt.Errorf("click element: %w", err)
 	}
@@ -253,6 +298,9 @@ func (e *Element) Click(ctx context.Context) error {
 	return nil
 }
 
+// Type focuses the element and types. Like Fill and Press, it sends keys to
+// whatever has focus, so a navigation that commits after the focus step sends
+// them to the new document.
 func (e *Element) Type(ctx context.Context, text string) error {
 	if err := e.Focus(ctx); err != nil {
 		return err
