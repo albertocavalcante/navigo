@@ -3,6 +3,7 @@ package launcher
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/albertocavalcante/navigo/cdp"
 	cdpbrowser "github.com/albertocavalcante/navigo/cdp/proto/browser"
+	"github.com/albertocavalcante/navigo/internal/pipe"
 	"github.com/albertocavalcante/navigo/internal/ws"
 )
 
@@ -28,6 +30,10 @@ const (
 	closeRequestTimeout = 5 * time.Second
 	removeTimeout       = 5 * time.Second
 )
+
+// ErrPipeUnsupported reports that [Options.Pipe] cannot be used on this
+// platform. Windows passes the pipes as handles, which is not implemented.
+var ErrPipeUnsupported = errors.New("remote debugging over a pipe is not supported on this platform")
 
 var errEarlierEndpoint = errors.New("DevToolsActivePort is left from an earlier browser; the profile may be in use")
 
@@ -51,13 +57,25 @@ type Options struct {
 	StartupTimeout time.Duration
 	Stdout         io.Writer
 	Stderr         io.Writer
+
+	// Pipe connects over --remote-debugging-pipe instead of a port, so no
+	// other program on the machine can reach the browser over the network.
+	// [Process.Transport] carries the connection and [Process.RemoteURL] is
+	// empty. Closing the transport ends the browser. It is not supported on
+	// Windows.
+	Pipe bool
+	// MaxMessageSize caps one CDP message over the pipe, in bytes. Zero means
+	// 64 MiB. It has no effect without Pipe: see [Remote.MaxMessageSize].
+	MaxMessageSize int64
 }
 
 // Process is a launched local browser. Close terminates only this process and
 // removes its user-data directory only when Local created that directory.
 type Process struct {
-	cmd         *exec.Cmd
-	remoteURL   string
+	cmd       *exec.Cmd
+	remoteURL string
+	// pipe is set only for a browser launched with Options.Pipe.
+	pipe        *pipe.Conn
 	userDataDir string
 	temporary   bool
 
@@ -82,6 +100,16 @@ func (p *Process) RemoteURL() string {
 		return ""
 	}
 	return p.remoteURL
+}
+
+// Transport returns the connection to a browser launched with [Options.Pipe],
+// for [cdp.NewConn] or navigo.ConnectTransport. It is nil otherwise. A pipe
+// serves one client: use the transport for one connection only.
+func (p *Process) Transport() cdp.Transport {
+	if p == nil || p.pipe == nil {
+		return nil
+	}
+	return p.pipe
 }
 
 // UserDataDir returns the dedicated browser profile directory.
@@ -137,6 +165,11 @@ func (p *Process) Close() error {
 		}
 		if err := p.reap(); err != nil && !isExpectedProcessExit(err) && closeErr == nil {
 			closeErr = fmt.Errorf("wait for browser process: %w", err)
+		}
+	}
+	if p.pipe != nil {
+		if err := p.pipe.Close(); err != nil && closeErr == nil {
+			closeErr = fmt.Errorf("close browser pipe: %w", err)
 		}
 	}
 	if p.temporary {
@@ -213,7 +246,8 @@ func (p *Process) askToClose() bool {
 	return true
 }
 
-// Launch starts a browser and waits until its CDP discovery endpoint is ready.
+// Launch starts a browser and waits until its CDP discovery endpoint is ready,
+// or with [Options.Pipe] until it answers over the pipe.
 //
 // A DevToolsActivePort already in the profile is ignored, not removed, since
 // its browser may still be running. Launch then fails if the new browser hands
@@ -225,6 +259,10 @@ func (p *Process) askToClose() bool {
 func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if err := validateAdditionalArgs(opts.Args); err != nil {
 		return nil, err
+	}
+	// Refused before anything is created: exec.Cmd passes no files on Windows.
+	if opts.Pipe && runtime.GOOS == "windows" {
+		return nil, fmt.Errorf("start browser process: %w", ErrPipeUnsupported)
 	}
 	executable, err := l.executable(opts.ExecutablePath)
 	if err != nil {
@@ -257,12 +295,27 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	cmd := commandContext(context.WithoutCancel(ctx), executable, args...)
 	cmd.Stdout = opts.Stdout
 	cmd.Stderr = opts.Stderr
-	if startErr := cmd.Start(); startErr != nil {
+	var conn *pipe.Conn
+	var browserEnds []*os.File
+	if opts.Pipe {
+		conn, browserEnds, err = attachPipe(cmd, opts.MaxMessageSize)
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+	}
+	startErr := cmd.Start()
+	// The browser has its own copies now. Keeping these open would hide its exit.
+	closeFiles(browserEnds)
+	if startErr != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		cleanup()
 		return nil, fmt.Errorf("start browser process: %w", startErr)
 	}
 
-	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{}), earlierEndpoint: earlierEndpoint}
+	process := &Process{cmd: cmd, pipe: conn, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{}), earlierEndpoint: earlierEndpoint}
 	// Notice an exit even when nobody is waiting, so Close knows about it. The
 	// profile stays until startup ends: a wrapper may exit before its browser.
 	go func() { _ = process.reap() }()
@@ -270,21 +323,93 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
 	}
-	pollInterval := l.PollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultPollInterval
+	if conn != nil {
+		err = waitForPipe(ctx, conn, timeout)
+	} else {
+		pollInterval := l.PollInterval
+		if pollInterval <= 0 {
+			pollInterval = defaultPollInterval
+		}
+		process.remoteURL, err = waitForDevToolsActivePort(ctx, portFile, earlierEndpoint, timeout, pollInterval)
 	}
-	remoteURL, err := waitForDevToolsActivePort(ctx, portFile, earlierEndpoint, timeout, pollInterval)
 	if err != nil {
 		_ = process.Close()
 		return nil, err
 	}
-	process.remoteURL = remoteURL
 	if temporary {
 		// Remove the profile after an exit that nobody else is waiting for.
 		go func() { _ = process.Wait() }()
 	}
 	return process, nil
+}
+
+// attachPipe gives cmd the two pipes of --remote-debugging-pipe: the browser
+// reads commands from descriptor 3 and writes to descriptor 4. It returns our
+// ends as a transport, and the browser's ends to close once it has started.
+func attachPipe(cmd *exec.Cmd, maxMessage int64) (*pipe.Conn, []*os.File, error) {
+	// ExtraFiles start at descriptor 3, so another file would take its place.
+	if len(cmd.ExtraFiles) != 0 {
+		return nil, nil, errors.New("open browser pipe: the command already passes files, and the pipe needs descriptors 3 and 4")
+	}
+	browserIn, commands, err := os.Pipe()
+	if err != nil {
+		return nil, nil, fmt.Errorf("open browser pipe: %w", err)
+	}
+	replies, browserOut, err := os.Pipe()
+	if err != nil {
+		closeFiles([]*os.File{browserIn, commands})
+		return nil, nil, fmt.Errorf("open browser pipe: %w", err)
+	}
+	conn, err := pipe.New(replies, commands, maxMessage)
+	if err != nil {
+		closeFiles([]*os.File{browserIn, commands, replies, browserOut})
+		return nil, nil, err
+	}
+	cmd.ExtraFiles = []*os.File{browserIn, browserOut}
+	return conn, cmd.ExtraFiles, nil
+}
+
+func closeFiles(files []*os.File) {
+	for _, file := range files {
+		_ = file.Close()
+	}
+}
+
+// waitForPipe waits until the browser answers a command, the only sign of
+// readiness without a port. It consumes nothing but that answer, which carries
+// an id that a cdp.Conn started afterwards has not used yet.
+func waitForPipe(ctx context.Context, transport cdp.Transport, timeout time.Duration) error {
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	const id = 1
+	request := fmt.Appendf(nil, `{"id":%d,"method":%q}`, id, cdpbrowser.CommandGetVersion)
+	// A failed Send that matters makes Read return it, as the Transport
+	// contract requires.
+	_ = transport.Send(waitCtx, request)
+	for {
+		data, err := transport.Read(waitCtx)
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EPIPE) {
+				return fmt.Errorf("wait for the browser to answer: it closed the pipe (the profile may be in use): %w", err)
+			}
+			return fmt.Errorf("wait for the browser to answer: %w", err)
+		}
+		var response struct {
+			ID    int        `json:"id"`
+			Error *cdp.Error `json:"error"`
+		}
+		if err := json.Unmarshal(data, &response); err != nil {
+			return fmt.Errorf("decode the browser's first message: %w", err)
+		}
+		if response.ID != id {
+			continue
+		}
+		if response.Error != nil {
+			return fmt.Errorf("ask the browser for its version: %w", response.Error)
+		}
+		return nil
+	}
 }
 
 func (l Local) executable(explicit string) (string, error) {
@@ -404,8 +529,12 @@ func removeProfile(dir string) error {
 }
 
 func launchArgs(profileDir string, opts Options) []string {
+	debugging := "--remote-debugging-port=0"
+	if opts.Pipe {
+		debugging = "--remote-debugging-pipe"
+	}
 	args := []string{
-		"--remote-debugging-port=0",
+		debugging,
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
@@ -424,6 +553,8 @@ func validateAdditionalArgs(args []string) error {
 	reserved := []string{
 		"--headless",
 		"--remote-debugging-address",
+		"--remote-debugging-io-pipes",
+		"--remote-debugging-pipe",
 		"--remote-debugging-port",
 		"--user-data-dir",
 	}

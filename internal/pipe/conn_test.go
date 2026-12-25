@@ -1,0 +1,308 @@
+//go:build !windows
+
+// Anonymous pipes on Windows take no deadlines, so Conn refuses them there.
+
+package pipe
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"testing"
+	"time"
+)
+
+// newTestConn returns a Conn and the browser's ends of its two pipes.
+func newTestConn(t *testing.T, maxMessage int64) (conn *Conn, fromConn, toConn *os.File) {
+	t.Helper()
+	fromConn, connOut, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe() error = %v", err)
+	}
+	connIn, toConn, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe() error = %v", err)
+	}
+	conn, err = New(connIn, connOut, maxMessage)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = fromConn.Close()
+		_ = toConn.Close()
+	})
+	return conn, fromConn, toConn
+}
+
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func write(t *testing.T, w io.Writer, data string) {
+	t.Helper()
+	if _, err := io.WriteString(w, data); err != nil {
+		t.Errorf("WriteString() error = %v", err)
+	}
+}
+
+func requireRead(t *testing.T, conn *Conn, want string) {
+	t.Helper()
+	got, err := conn.Read(testContext(t))
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if string(got) != want {
+		t.Fatalf("Read() = %d bytes %.40q, want %d bytes %.40q", len(got), got, len(want), want)
+	}
+}
+
+func TestSendEndsMessageWithNUL(t *testing.T) {
+	conn, fromConn, _ := newTestConn(t, 0)
+	for _, message := range []string{`{"id":1}`, `{"id":2}`} {
+		if err := conn.Send(testContext(t), []byte(message)); err != nil {
+			t.Fatalf("Send() error = %v", err)
+		}
+	}
+	reader := bufio.NewReader(fromConn)
+	for _, want := range []string{"{\"id\":1}\x00", "{\"id\":2}\x00"} {
+		if got, err := reader.ReadString(0); err != nil || got != want {
+			t.Fatalf("ReadString() = (%q, %v), want %q", got, err, want)
+		}
+	}
+}
+
+func TestReadSeparatesMessagesSentTogether(t *testing.T) {
+	conn, _, toConn := newTestConn(t, 0)
+	write(t, toConn, "one\x00two\x00")
+	requireRead(t, conn, "one")
+	requireRead(t, conn, "two")
+}
+
+func TestReadJoinsAMessageSplitOverReads(t *testing.T) {
+	conn, _, toConn := newTestConn(t, 0)
+	go func() {
+		for _, part := range []string{`{"me`, `thod":`, `"x"}`, "\x00next\x00"} {
+			write(t, toConn, part)
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	requireRead(t, conn, `{"method":"x"}`)
+	requireRead(t, conn, "next")
+}
+
+func TestLargeMessagesBothWays(t *testing.T) {
+	conn, fromConn, toConn := newTestConn(t, 0)
+	large := bytes.Repeat([]byte("a"), 8<<20)
+
+	go write(t, toConn, string(large)+"\x00")
+	requireRead(t, conn, string(large))
+
+	received := make(chan []byte, 1)
+	go func() {
+		data, _ := bufio.NewReader(fromConn).ReadBytes(0)
+		received <- data
+	}()
+	if err := conn.Send(testContext(t), large); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if got := <-received; !bytes.Equal(got, append(bytes.Clone(large), 0)) {
+		t.Fatalf("peer received %d bytes, want %d and a NUL", len(got), len(large))
+	}
+}
+
+func TestReadRefusesAMessageAboveTheLimit(t *testing.T) {
+	for _, tc := range []struct{ name, data string }{
+		{name: "ended", data: "123456789\x00"},
+		{name: "never ended", data: string(bytes.Repeat([]byte("a"), 200<<10))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _, toConn := newTestConn(t, 8)
+			go func() { _, _ = io.WriteString(toConn, tc.data) }()
+			for range 2 {
+				if _, err := conn.Read(testContext(t)); !errors.Is(err, ErrMessageTooLarge) {
+					t.Fatalf("Read() error = %v, want ErrMessageTooLarge", err)
+				}
+			}
+		})
+	}
+}
+
+func TestMessageAtTheLimit(t *testing.T) {
+	conn, _, toConn := newTestConn(t, 8)
+	write(t, toConn, "12345678\x00")
+	requireRead(t, conn, "12345678")
+	if err := conn.Send(testContext(t), []byte("12345678")); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+}
+
+// A refused message never reaches the pipe, so the stream stays usable.
+func TestSendRefusesWhatItCannotFrame(t *testing.T) {
+	conn, fromConn, _ := newTestConn(t, 8)
+	if err := conn.Send(testContext(t), []byte("123456789")); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("Send() error = %v, want ErrMessageTooLarge", err)
+	}
+	if err := conn.Send(testContext(t), []byte("a\x00b")); err == nil {
+		t.Fatal("Send() of a NUL byte error = nil")
+	}
+	if err := conn.Send(testContext(t), []byte("ok")); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if got, err := bufio.NewReader(fromConn).ReadString(0); err != nil || got != "ok\x00" {
+		t.Fatalf("peer read (%q, %v), want only ok", got, err)
+	}
+}
+
+func TestPeerClosing(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		want       error
+	}{
+		{name: "between messages", data: "", want: io.EOF},
+		{name: "in the middle of a message", data: `{"id":`, want: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, fromConn, toConn := newTestConn(t, 0)
+			write(t, toConn, "whole\x00"+tc.data)
+			_ = toConn.Close()
+			requireRead(t, conn, "whole")
+			for range 2 {
+				_, err := conn.Read(testContext(t))
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("Read() error = %v, want %v", err, tc.want)
+				}
+			}
+			// The connection closed itself, so the peer sees the end as well.
+			if _, err := fromConn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Fatalf("peer Read() error = %v, want io.EOF", err)
+			}
+		})
+	}
+}
+
+func TestReadHonoursContextAndKeepsThePartialMessage(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func(context.Context) (context.Context, context.CancelFunc)
+		want error
+	}{
+		{name: "deadline", want: context.DeadlineExceeded, ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			return context.WithTimeout(ctx, 50*time.Millisecond)
+		}},
+		{name: "cancel", want: context.Canceled, ctx: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(ctx)
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return ctx, cancel
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _, toConn := newTestConn(t, 0)
+			write(t, toConn, "hal")
+			ctx, cancel := tc.ctx(t.Context())
+			defer cancel()
+			if _, err := conn.Read(ctx); !errors.Is(err, tc.want) {
+				t.Fatalf("Read() error = %v, want %v", err, tc.want)
+			}
+			write(t, toConn, "f\x00")
+			requireRead(t, conn, "half")
+		})
+	}
+}
+
+func TestSendWithEndedContextLeavesTheStreamUsable(t *testing.T) {
+	conn, fromConn, _ := newTestConn(t, 0)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := conn.Send(ctx, []byte("no")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Send() error = %v, want context.Canceled", err)
+	}
+	if err := conn.Send(testContext(t), []byte("yes")); err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if got, err := bufio.NewReader(fromConn).ReadString(0); err != nil || got != "yes\x00" {
+		t.Fatalf("peer read (%q, %v), want only yes", got, err)
+	}
+}
+
+// The peer reads nothing, so the pipe fills and the write is cut off.
+func TestFailedSendMakesReadFail(t *testing.T) {
+	conn, _, _ := newTestConn(t, 0)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(testContext(t))
+		readErr <- err
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	large := bytes.Repeat([]byte("a"), 8<<20)
+	if err := conn.Send(ctx, large); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Send() error = %v, want context.DeadlineExceeded", err)
+	}
+	if err := <-readErr; !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
+		t.Fatalf("Read() error = %v, want the send failure", err)
+	}
+	if err := conn.Send(testContext(t), []byte("later")); err == nil {
+		t.Fatal("Send() after a failed send error = nil")
+	}
+}
+
+// A sender waiting for another to finish must still notice its context.
+func TestQueuedSendHonoursContext(t *testing.T) {
+	conn, _, _ := newTestConn(t, 0)
+	first := make(chan error, 1)
+	go func() { first <- conn.Send(testContext(t), bytes.Repeat([]byte("a"), 8<<20)) }()
+	time.Sleep(50 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := conn.Send(ctx, []byte("b")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued Send() error = %v, want context.DeadlineExceeded", err)
+	}
+	_ = conn.Close()
+	if err := <-first; err == nil {
+		t.Fatal("blocked Send() after Close error = nil")
+	}
+}
+
+func TestCloseUnblocksRead(t *testing.T) {
+	conn, _, _ := newTestConn(t, 0)
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(context.Background())
+		readErr <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	select {
+	case err := <-readErr:
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("Read() error = %v, want one matching io.EOF", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not unblock Read()")
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("second Close() error = %v", err)
+	}
+}
+
+func TestNewRefusesFilesWithoutDeadlines(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "plain")
+	if err != nil {
+		t.Fatalf("CreateTemp() error = %v", err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := New(file, file, 0); err == nil {
+		t.Fatal("New() over a plain file error = nil")
+	}
+}
