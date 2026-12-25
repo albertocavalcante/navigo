@@ -184,10 +184,11 @@ type NavigationEvent struct {
 }
 
 // OnNavigation calls handler for every main-frame navigation, including
-// same-document ones, from a separate goroutine. The returned function stops
-// delivery and is safe to call more than once.
+// same-document ones, from a separate goroutine. None are dropped: they queue
+// while handler is busy. The returned function stops delivery and is safe to
+// call more than once.
 func (p *Page) OnNavigation(handler func(NavigationEvent)) (stop func()) {
-	events, cancel := p.session.Subscribe(32)
+	events, cancel := p.session.SubscribeLossless()
 	go func() {
 		for event := range events {
 			if nav, ok := p.decodeNavigation(event); ok {
