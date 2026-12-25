@@ -1,0 +1,67 @@
+<!doctype html>
+<title>guard</title>
+<body>
+<script src="/lib.js"></script>
+<script>
+const who = new URLSearchParams(location.search).get("who") || "top";
+sends(who);
+if (who === "top") {
+  const add = (tag, props, to = document.body) => {
+    const el = Object.assign(document.createElement(tag), props);
+    to.append(el);
+    return el;
+  };
+  const post = { method: "POST", body: "b" };
+  const origin = location.origin;
+  const other = origin.replace("127.0.0.1", "localhost"); // another site, so another process
+
+  // Frames
+  add("iframe", { src: "/page?who=frame" });
+  add("iframe", { src: `${other}/page?who=crossframe` });
+  add("iframe", { src: "/page?who=sandboxframe", sandbox: "allow-scripts" });
+  add("iframe", {}).contentWindow.fetch(`${origin}/sink/blankframe-fetch`, post).catch(() => {});
+  add("iframe", { srcdoc: `<script>fetch("${origin}/sink/srcdoc-fetch", { method: "POST", mode: "no-cors", body: "b" })<\/script>` });
+
+  // New tabs
+  open("/page?who=popup");
+  open("/page?who=popup-noopener", "_blank", "noopener");
+  open(`${other}/page?who=crosspopup`);
+  open("about:blank").fetch(`${origin}/sink/blankpopup-fetch`, post).catch(() => {});
+
+  // Workers
+  new Worker("/worker.js?who=worker");
+  new Worker(URL.createObjectURL(new Blob([`importScripts("${origin}/lib.js"); sends("blobworker", "${origin}")`])));
+  new SharedWorker("/worker.js?who=shared");
+  navigator.serviceWorker.register("/service.js");
+
+  // Forms
+  const form = (action, target) => add("form", { method: "POST", action, target }).submit();
+  add("iframe", { name: "formframe" });
+  add("iframe", { name: "redirectframe" });
+  form("/sink/form-newtab", "_blank");
+  form("/sink/form-frame", "formframe");
+  form("/redirect?to=form-redirect", "redirectframe");
+  fetch("/redirect?to=fetch-redirect").catch(() => {});
+
+  // Chrome asks the other site first, with a request of its own
+  fetch(`${other}/lib.js`, { headers: { "X-Custom": "1" } }).catch(() => {});
+
+  // What the browser sends for an element or a rule
+  add("img", { src: "/sink/image" });
+  add("a", { href: "#x", ping: "/sink/ping" }).click();
+  add("a", { href: "/sink/download", download: "x" }).click();
+  add("link", { rel: "prefetch", href: "/sink/prefetch" }, document.head);
+  add("script", { type: "speculationrules", textContent: JSON.stringify({
+    prerender: [{ urls: ["/page?who=prerender"], eagerness: "immediate" }],
+  }) }, document.head);
+  add("script", { src: "data:text/javascript,0" }); // breaks the CSP that has a report-uri
+  if (globalThis.fetchLater) fetchLater("/sink/later-timer", { ...post, activateAfter: 100 });
+
+  // Requests that outlive the page
+  addEventListener("pagehide", () => {
+    navigator.sendBeacon("/sink/pagehide-beacon", "b");
+    fetch("/sink/pagehide-keepalive", { ...post, keepalive: true });
+    if (globalThis.fetchLater) fetchLater("/sink/pagehide-later", post);
+  });
+}
+</script>

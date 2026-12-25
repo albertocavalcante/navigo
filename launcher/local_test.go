@@ -120,6 +120,31 @@ func TestProcessCloseWithLocalChrome(t *testing.T) {
 	}
 }
 
+func TestWaitRemovesProfileWrittenAfterCrash(t *testing.T) {
+	local := Local{CommandContext: helperCommandContext, PollInterval: time.Millisecond}
+	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	if err := process.cmd.Process.Kill(); err != nil {
+		t.Fatalf("Kill() error = %v", err)
+	}
+
+	// Stands for Chrome's network process, which outlives the main one.
+	<-process.exited
+	written := make(chan error, 1)
+	time.AfterFunc(300*time.Millisecond, func() {
+		written <- os.MkdirAll(filepath.Join(process.UserDataDir(), "Default", "Cache"), 0o700)
+	})
+	_ = process.Wait()
+	if err := <-written; err != nil {
+		t.Fatalf("write to the profile: %v", err)
+	}
+	if _, err := os.Stat(process.UserDataDir()); !os.IsNotExist(err) {
+		t.Errorf("temporary profile still exists: %v", err)
+	}
+}
+
 func TestProcessCloseAfterExitLeavesTheProfileAlone(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -5,6 +5,7 @@ package navigo
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -69,4 +70,29 @@ func TestPipeWithLocalChrome(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Error("the browser outlived Browser.Close()")
 	}
+}
+
+func TestGuardRefusesPipeWithLocalChrome(t *testing.T) {
+	if os.Getenv("NAVIGO_TEST_CHROME") != "1" {
+		t.Skip("set NAVIGO_TEST_CHROME=1 to run against a local Chrome")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	process, err := launcher.Local{}.Launch(ctx, launcher.Options{Headless: true, Pipe: true})
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	defer func() { _ = process.Close() }()
+	browser, err := ConnectTransport(ctx, process.Transport())
+	if err != nil {
+		t.Fatalf("ConnectTransport() error = %v", err)
+	}
+	defer func() { _ = browser.Close() }()
+
+	err = browser.Guard(ctx, func(context.Context, GuardedRequest) bool { return true }, nil)
+	if !errors.Is(err, ErrGuardLost) || !strings.Contains(err.Error(), "one connection") {
+		t.Errorf("Guard() error = %v, want ErrGuardLost naming the connection", err)
+	}
+	expectExit(t, process)
 }

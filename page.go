@@ -116,6 +116,10 @@ type executionContextState struct {
 }
 
 func (b *Browser) NewPage(ctx context.Context) (*Page, error) {
+	if err := b.guardFailure(); err != nil {
+		return nil, fmt.Errorf("create target: %w", err)
+	}
+
 	root := b.conn.RootSession()
 
 	targetResult, err := cdptarget.CreateTarget("about:blank").Do(ctx, root)
