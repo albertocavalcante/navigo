@@ -452,6 +452,45 @@ func TestParseDevToolsActivePort(t *testing.T) {
 	}
 }
 
+func TestWaitForDevToolsActivePortOutlastsReadErrors(t *testing.T) {
+	// A directory in the file's place makes every read fail.
+	file := filepath.Join(t.TempDir(), "DevToolsActivePort")
+	if err := os.Mkdir(file, 0o700); err != nil {
+		t.Fatalf("Mkdir() error = %v", err)
+	}
+	replaced := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() {
+		if err := os.Remove(file); err != nil {
+			replaced <- err
+			return
+		}
+		replaced <- os.WriteFile(file, []byte("43210\n/devtools/browser/test\n"), 0o600)
+	})
+
+	got, err := waitForDevToolsActivePort(t.Context(), file, 5*time.Second, time.Millisecond)
+	if replaceErr := <-replaced; replaceErr != nil {
+		t.Fatalf("replace directory: %v", replaceErr)
+	}
+	if err != nil {
+		t.Fatalf("waitForDevToolsActivePort() error = %v", err)
+	}
+	if want := "http://127.0.0.1:43210"; got != want {
+		t.Fatalf("waitForDevToolsActivePort() = %q, want %q", got, want)
+	}
+}
+
+func TestWaitForDevToolsActivePortReportsLastReadError(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "DevToolsActivePort")
+	if err := os.Mkdir(file, 0o700); err != nil {
+		t.Fatalf("Mkdir() error = %v", err)
+	}
+	_, err := waitForDevToolsActivePort(t.Context(), file, 100*time.Millisecond, time.Millisecond)
+	var pathErr *os.PathError
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &pathErr) {
+		t.Fatalf("waitForDevToolsActivePort() error = %v, want the deadline and the read error", err)
+	}
+}
+
 func TestLaunchArgsVisibleByDefault(t *testing.T) {
 	got := launchArgs("/tmp/profile", Options{InitialURL: "https://example.test", Args: []string{"--lang=en-US"}})
 	for _, want := range []string{"--remote-debugging-port=0", "--user-data-dir=/tmp/profile", "--lang=en-US", "https://example.test"} {
