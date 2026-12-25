@@ -52,7 +52,7 @@ func TestReadContextCancellationUsesReadDeadlineOnly(t *testing.T) {
 		_ = server.Close()
 	}()
 
-	conn := &Conn{conn: client, reader: bufio.NewReader(client), limits: defaultLimits()}
+	conn := newConn(client, bufio.NewReader(client), defaultLimits())
 	ctx, cancel := context.WithCancel(context.Background())
 
 	done := make(chan error, 1)
