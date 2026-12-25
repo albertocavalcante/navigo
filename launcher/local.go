@@ -288,10 +288,35 @@ func browserCandidates(goos string) []string {
 			"/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
 		}
 	case "windows":
-		return []string{"chrome.exe", "msedge.exe", "chromium.exe"}
+		return windowsBrowserCandidates()
 	default:
 		return []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
 	}
+}
+
+// windowsBrowserCandidates lists the default Chrome and Edge install paths
+// before the PATH names: neither installer adds itself to PATH.
+func windowsBrowserCandidates() []string {
+	chrome := []string{"Google", "Chrome", "Application", "chrome.exe"}
+	edge := []string{"Microsoft", "Edge", "Application", "msedge.exe"}
+	installs := []struct {
+		rootEnv string
+		path    []string
+	}{
+		{"ProgramFiles", chrome},
+		{"ProgramFiles(x86)", chrome},
+		{"LocalAppData", chrome},
+		{"ProgramFiles(x86)", edge},
+		{"ProgramFiles", edge},
+	}
+	var candidates []string
+	for _, install := range installs {
+		// An unset variable would yield a path relative to the working directory.
+		if root := os.Getenv(install.rootEnv); root != "" {
+			candidates = append(candidates, filepath.Join(append([]string{root}, install.path...)...))
+		}
+	}
+	return append(candidates, "chrome.exe", "msedge.exe", "chromium.exe")
 }
 
 func prepareProfile(configured string) (string, bool, error) {
