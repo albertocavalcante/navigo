@@ -130,6 +130,9 @@ func WithResponsePhrase(phrase string) FulfillOption {
 	}
 }
 
+// Route calls handler for requests whose URL matches pattern, a CDP urlPattern:
+// "*" is any run of characters, "?" is zero or one, and "\" escapes the next
+// character. An empty pattern matches every request.
 func (p *Page) Route(ctx context.Context, pattern string, handler RouteHandler, opts ...RouteOption) (func(), error) {
 	if handler == nil {
 		return nil, errors.New("route request: nil handler")
@@ -536,34 +539,74 @@ func interceptedRequestStage(paused cdpfetch.RequestPaused) InterceptStage {
 	return InterceptStageRequest
 }
 
+// globMatch reports whether value matches pattern the way Chrome matches a CDP
+// RequestPattern.urlPattern (base::MatchPattern): "*" is any run of characters,
+// "?" is zero or one character, and "\" makes the next character literal.
+//
+// It must agree with Chrome both ways: a miss leaves a paused request without
+// its handler, and an extra hit can hand it to another route's handler.
 func globMatch(pattern, value string) bool {
-	if pattern == "" || pattern == "*" {
+	if pattern == "" {
 		return true
 	}
 
-	valueRunes := []rune(value)
-	dp := make([]bool, len(valueRunes)+1)
-	dp[0] = true
+	p, v := []rune(pattern), []rune(value)
+	for {
+		// A run of wildcards allows the next literal run to start at most
+		// maxSkip characters further on.
+		maxSkip, unbounded := 0, false
+		for len(p) > 0 && (p[0] == '*' || p[0] == '?') {
+			if p[0] == '*' {
+				unbounded = true
+			} else {
+				maxSkip++
+			}
+			p = p[1:]
+		}
+		if unbounded || maxSkip > len(v) {
+			maxSkip = len(v)
+		}
 
-	for _, token := range pattern {
-		next := make([]bool, len(valueRunes)+1)
-		switch token {
-		case '*':
-			for idx := range valueRunes {
-				next[idx+1] = next[idx] || dp[idx+1] || dp[idx]
-			}
-			next[0] = dp[0]
-		case '?':
-			for idx := range valueRunes {
-				next[idx+1] = dp[idx]
-			}
-		default:
-			for idx, char := range valueRunes {
-				next[idx+1] = dp[idx] && char == token
+		// Like Chrome, take the first place it fits and never go back. Chrome
+		// also carries a pattern's dangling "\" into the next attempt, so
+		// escaped outlives each one.
+		found, escaped := false, false
+		for skip := 0; skip <= maxSkip && !found; skip++ {
+			restPattern, restValue, ok := matchLiteralRun(p, v[skip:], &escaped)
+			if ok {
+				p, v, found = restPattern, restValue, true
 			}
 		}
-		dp = next
+		if !found {
+			return false
+		}
+		if len(p) == 0 {
+			return true
+		}
+	}
+}
+
+// matchLiteralRun matches pattern against the start of value up to the next
+// unescaped wildcard. A run that ends the pattern must also end the value.
+func matchLiteralRun(pattern, value []rune, escaped *bool) (restPattern, restValue []rune, ok bool) {
+	for ; len(pattern) > 0; pattern = pattern[1:] {
+		char := pattern[0]
+		if !*escaped {
+			switch char {
+			case '*', '?':
+				return pattern, value, true
+			case '\\':
+				*escaped = true
+				continue
+			}
+		}
+		*escaped = false
+
+		if len(value) == 0 || value[0] != char {
+			return nil, nil, false
+		}
+		value = value[1:]
 	}
 
-	return dp[len(valueRunes)]
+	return pattern, value, len(value) == 0
 }

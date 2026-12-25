@@ -251,3 +251,43 @@ func expectFetchFulfill(t *testing.T, transport *fakeTransport, id int, requestI
 func jsonNumber(value int) string {
 	return strconv.Itoa(value)
 }
+
+// The expected results are what Chrome does with the same urlPattern in
+// Fetch.enable: it pauses the request exactly when want is true.
+func TestGlobMatchFollowsCDP(t *testing.T) {
+	t.Parallel()
+
+	const host = "https://example.com"
+	for _, tc := range []struct {
+		pattern, path string
+		want          bool
+	}{
+		{`*example.com/a\?b=1`, "/a?b=1", true},
+		{`*example.com/a\?b=1`, "/aXb=1", false},
+		{`*example.com/a\*`, "/a*", true},
+		{`*example.com/a\*`, "/ab", false},
+		{`*example.com/\a\b`, "/ab", true},
+		{`*example.com/ab\`, "/ab", true},
+		{`*example.com/?\`, "/b", false},
+		{`*example.com/a\\b`, `/a\b`, true},
+		{`*example.com/a?c`, "/ac", true},
+		{`*example.com/a?c`, "/abc", true},
+		{`*example.com/a?c`, "/abbc", false},
+		{`*example.com/a??c`, "/ac", true},
+		{`*example.com/a??c`, "/abc", true},
+		{`*example.com/a??c`, "/abbbc", false},
+		{`*example.com/ab?`, "/ab", true},
+		{`*example.com/a*?`, "/a", true},
+		// Chrome takes the first place a literal run fits and does not go back.
+		{`*example.com/?aa?b`, "/aaaxb", false},
+		{`*example.com/a`, "/a", true},
+		{`example.com/a`, "/a", false},
+		{`*example.com/a`, "/ab", false},
+		{`*/a*c`, "/abcbc", true},
+		{`*`, "/anything", true},
+	} {
+		if got := globMatch(tc.pattern, host+tc.path); got != tc.want {
+			t.Errorf("globMatch(%q, %q) = %t, want %t", tc.pattern, host+tc.path, got, tc.want)
+		}
+	}
+}
