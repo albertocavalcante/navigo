@@ -11,7 +11,8 @@ import (
 	cdpfetch "github.com/albertocavalcante/navigo/cdp/proto/fetch"
 )
 
-// routeCleanupTimeout bounds the CDP calls that undo or remove a route.
+// routeCleanupTimeout bounds each step that undoes, removes or tears down
+// routes: a wait for the route lock, or a CDP call.
 const routeCleanupTimeout = 5 * time.Second
 
 var errInterceptedRequestResolved = errors.New("intercepted request already resolved")
@@ -136,6 +137,9 @@ func WithResponsePhrase(phrase string) FulfillOption {
 // Route calls handler for requests whose URL matches pattern, a CDP urlPattern:
 // "*" is any run of characters, "?" is zero or one, and "\" escapes the next
 // character. An empty pattern matches every request.
+//
+// The returned func removes the route. Fetch is disabled with the last one; if
+// that fails, paused requests are still continued and calling it again retries.
 func (p *Page) Route(ctx context.Context, pattern string, handler RouteHandler, opts ...RouteOption) (func(), error) {
 	if handler == nil {
 		return nil, errors.New("route request: nil handler")
@@ -191,18 +195,29 @@ func (p *Page) Route(ctx context.Context, pattern string, handler RouteHandler, 
 
 		return nil, errors.Join(err, p.applyRoutes(undoCtx))
 	}
+	if p.isClosed() {
+		// Close gave up waiting for this call, so the teardown is left to it.
+		undoCtx, undoCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
+		defer undoCancel()
+
+		return nil, errors.Join(errors.New("route request: page closed"), p.stopRoutes(undoCtx))
+	}
 
 	cancel := func() {
 		p.removeRoute(id)
 
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
-		defer stopCancel()
+		lockCtx, lockCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
+		defer lockCancel()
 
-		unlock, err := p.lockRoutes(stopCtx)
+		unlock, err := p.lockRoutes(lockCtx)
 		if err != nil {
 			return
 		}
 		defer unlock()
+
+		// A new deadline: the wait must not use up the time for the CDP calls.
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
+		defer stopCancel()
 
 		_ = p.applyRoutes(stopCtx)
 	}
@@ -297,44 +312,61 @@ func (p *Page) ensureRouteLoop() error {
 	return nil
 }
 
-// stopRoutes removes every route. The caller must hold the route lock.
+// stopRoutes removes every route, disables Fetch and ends the route loop. If
+// Fetch cannot be disabled the loop keeps running, so that requests Chrome
+// still pauses are continued, and a later call tries again. The caller must
+// hold the route lock.
 func (p *Page) stopRoutes(ctx context.Context) error {
 	p.mu.Lock()
+	clear(p.routes)
 	cancel := p.routeCancel
 	done := p.routeDone
-	p.routeCancel = nil
-	p.routeDone = nil
-	clear(p.routes)
 	p.mu.Unlock()
+
+	if done == nil {
+		return nil
+	}
+
+	if p.session != nil {
+		if err := cdpfetch.Disable().Do(ctx, p.session); err != nil {
+			return fmt.Errorf("route request: disable fetch domain: %w", err)
+		}
+	}
 
 	if cancel != nil {
 		cancel()
 	}
-	if done != nil {
-		<-done
-	}
-	if cancel == nil && done == nil {
-		return nil
-	}
+	<-done
 
-	if p.session == nil {
-		return nil
-	}
-	if err := cdpfetch.Disable().Do(ctx, p.session); err != nil {
-		return fmt.Errorf("route request: disable fetch domain: %w", err)
-	}
+	p.mu.Lock()
+	p.routeCancel = nil
+	p.routeDone = nil
+	p.mu.Unlock()
 
 	return nil
 }
 
+// closeRoutes is stopRoutes for Page.Close.
 func (p *Page) closeRoutes(ctx context.Context) error {
-	unlock, err := p.lockRoutes(ctx)
+	// A Route call stuck on Chrome must not keep Close from the target.
+	lockCtx, lockCancel := context.WithTimeout(ctx, routeCleanupTimeout)
+	defer lockCancel()
+
+	unlock, err := p.lockRoutes(lockCtx)
 	if err != nil {
 		return fmt.Errorf("route request: %w", err)
 	}
 	defer unlock()
 
-	return p.stopRoutes(ctx)
+	stopCtx, stopCancel := teardownContext(ctx)
+	defer stopCancel()
+
+	return p.stopRoutes(stopCtx)
+}
+
+// teardownContext is for a call that must be made even if ctx is done.
+func teardownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), routeCleanupTimeout)
 }
 
 func (p *Page) syncRoutes(ctx context.Context) error {
