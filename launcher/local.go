@@ -112,7 +112,7 @@ func (p *Process) Close() error {
 			}
 			select {
 			case <-p.exited:
-			case <-time.After(2 * time.Second):
+			case <-time.After(exitGrace()):
 				if err := p.cmd.Process.Kill(); !isProcessGone(err) && closeErr == nil {
 					closeErr = fmt.Errorf("kill browser process: %w", err)
 				}
@@ -137,6 +137,15 @@ func (p *Process) hasExited() bool {
 	default:
 		return false
 	}
+}
+
+// exitGrace is how long Close waits after requestExit before killing. Windows
+// Chrome that has only just started can take over 2s to honor Browser.close.
+func exitGrace() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 5 * time.Second
+	}
+	return 2 * time.Second
 }
 
 // requestExit starts the shutdown that Close then waits for. Windows cannot
