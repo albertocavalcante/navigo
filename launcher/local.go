@@ -12,12 +12,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/albertocavalcante/navigo/cdp"
+	cdpbrowser "github.com/albertocavalcante/navigo/cdp/proto/browser"
+	"github.com/albertocavalcante/navigo/internal/ws"
 )
 
 const (
 	defaultStartupTimeout = 15 * time.Second
 	defaultPollInterval   = 50 * time.Millisecond
+	// A browser that has only just started can take seconds to answer.
+	closeRequestTimeout = 5 * time.Second
+	removeTimeout       = 5 * time.Second
 )
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
@@ -51,6 +59,8 @@ type Process struct {
 
 	waitOnce sync.Once
 	waitErr  error
+	// exited is closed once the browser has exited and been waited for.
+	exited chan struct{}
 }
 
 // ResolveExecutable returns the explicit or discovered Chrome/Chromium binary
@@ -82,6 +92,7 @@ func (p *Process) Wait() error {
 	}
 	p.waitOnce.Do(func() {
 		p.waitErr = p.cmd.Wait()
+		close(p.exited)
 	})
 	return p.waitErr
 }
@@ -93,31 +104,96 @@ func (p *Process) Close() error {
 	}
 	var closeErr error
 	if p.cmd != nil && p.cmd.Process != nil {
-		if err := p.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			closeErr = fmt.Errorf("interrupt browser process: %w", err)
+		// An exited browser has nothing to ask or kill, and its profile may
+		// by now belong to another one.
+		if !p.hasExited() {
+			if err := p.requestExit(); err != nil {
+				closeErr = err
+			}
+			select {
+			case <-p.exited:
+			case <-time.After(exitGrace()):
+				if err := p.cmd.Process.Kill(); !isProcessGone(err) && closeErr == nil {
+					closeErr = fmt.Errorf("kill browser process: %w", err)
+				}
+			}
 		}
-		done := make(chan error, 1)
-		go func() { done <- p.Wait() }()
-		select {
-		case err := <-done:
-			if err != nil && !isExpectedProcessExit(err) && closeErr == nil {
-				closeErr = fmt.Errorf("wait for browser process: %w", err)
-			}
-		case <-time.After(2 * time.Second):
-			if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && closeErr == nil {
-				closeErr = fmt.Errorf("kill browser process: %w", err)
-			}
-			if err := <-done; err != nil && !isExpectedProcessExit(err) && closeErr == nil {
-				closeErr = fmt.Errorf("wait for killed browser process: %w", err)
-			}
+		if err := p.Wait(); err != nil && !isExpectedProcessExit(err) && closeErr == nil {
+			closeErr = fmt.Errorf("wait for browser process: %w", err)
 		}
 	}
 	if p.temporary {
-		if err := os.RemoveAll(p.userDataDir); err != nil && closeErr == nil {
+		if err := removeProfile(p.userDataDir); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("remove temporary browser profile: %w", err)
 		}
 	}
 	return closeErr
+}
+
+func (p *Process) hasExited() bool {
+	select {
+	case <-p.exited:
+		return true
+	default:
+		return false
+	}
+}
+
+// exitGrace is how long Close waits after requestExit before killing. Windows
+// Chrome that has only just started can take over 2s to honor Browser.close.
+func exitGrace() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 5 * time.Second
+	}
+	return 2 * time.Second
+}
+
+// requestExit starts the shutdown that Close then waits for. Windows cannot
+// deliver an interrupt, so there the browser is asked over CDP, and killed at
+// once if it cannot be asked.
+func (p *Process) requestExit() error {
+	if runtime.GOOS != "windows" {
+		if err := p.cmd.Process.Signal(os.Interrupt); !isProcessGone(err) {
+			return fmt.Errorf("interrupt browser process: %w", err)
+		}
+		return nil
+	}
+	if p.askToClose() {
+		return nil
+	}
+	if err := p.cmd.Process.Kill(); !isProcessGone(err) {
+		return fmt.Errorf("kill browser process: %w", err)
+	}
+	return nil
+}
+
+// askToClose sends Browser.close and reports whether it reached a DevTools
+// endpoint. It reads DevToolsActivePort again for the browser's unguessable
+// WebSocket path, so another browser that reused the port is never closed.
+func (p *Process) askToClose() bool {
+	data, err := os.ReadFile(filepath.Join(p.userDataDir, "DevToolsActivePort"))
+	if err != nil {
+		return false
+	}
+	remoteURL, err := parseDevToolsActivePort(data)
+	if err != nil {
+		return false
+	}
+	browserPath := strings.TrimSpace(strings.Split(strings.TrimSpace(string(data)), "\n")[1])
+
+	ctx, cancel := context.WithTimeout(context.Background(), closeRequestTimeout)
+	defer cancel()
+	transport, err := ws.Dial(ctx, "ws"+strings.TrimPrefix(remoteURL, "http")+browserPath)
+	if err != nil {
+		return false
+	}
+	conn := cdp.NewConn(transport)
+	defer func() { _ = conn.Close() }()
+	go func() { _ = conn.Run(ctx) }()
+	// The browser may drop the connection before it replies, so an error here
+	// does not mean the request was lost.
+	_ = cdpbrowser.Close().Do(ctx, conn.RootSession())
+	return true
 }
 
 // Launch starts a browser and waits until its CDP discovery endpoint is ready.
@@ -153,7 +229,9 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		return nil, fmt.Errorf("start browser process: %w", startErr)
 	}
 
-	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary}
+	process := &Process{cmd: cmd, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{})}
+	// Notice an exit even when nobody is waiting, so Close knows about it.
+	go func() { _ = process.Wait() }()
 	timeout := opts.StartupTimeout
 	if timeout <= 0 {
 		timeout = defaultStartupTimeout
@@ -249,6 +327,19 @@ func prepareProfile(configured string) (string, bool, error) {
 	return dir, false, nil
 }
 
+// removeProfile retries because on Windows the browser's child processes can
+// hold profile files for a moment after the main process has exited.
+func removeProfile(dir string) error {
+	deadline := time.Now().Add(removeTimeout)
+	for {
+		err := os.RemoveAll(dir)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(defaultPollInterval)
+	}
+}
+
 func launchArgs(profileDir string, opts Options) []string {
 	args := []string{
 		"--remote-debugging-port=0",
@@ -328,6 +419,14 @@ func parseDevToolsActivePort(data []byte) (string, error) {
 		return "", errors.New("parse DevToolsActivePort: invalid browser websocket path")
 	}
 	return "http://127.0.0.1:" + strconv.Itoa(port), nil
+}
+
+// isProcessGone reports that signaling or killing the process needs no
+// further action. Once Wait has released the handle, Windows reports EINVAL
+// instead of os.ErrProcessDone.
+func isProcessGone(err error) bool {
+	return err == nil || errors.Is(err, os.ErrProcessDone) ||
+		(runtime.GOOS == "windows" && errors.Is(err, syscall.EINVAL))
 }
 
 func isExpectedProcessExit(err error) bool {
