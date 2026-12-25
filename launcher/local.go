@@ -29,6 +29,8 @@ const (
 	// A browser that has only just started can take seconds to answer.
 	closeRequestTimeout = 5 * time.Second
 	removeTimeout       = 5 * time.Second
+	// lateWrites is how long after a crash the profile can be written to again.
+	lateWrites = time.Second
 )
 
 // ErrPipeUnsupported reports that [Options.Pipe] cannot be used on this
@@ -53,6 +55,11 @@ type Options struct {
 	UserDataDir    string
 	InitialURL     string
 	Headless       bool
+	// Guarded starts the browser the way navigo's Browser.Guard needs it: with
+	// what sends requests that cannot be stopped turned off. It also changes a
+	// preference in the profile, which stays: no speculative loading. It cannot
+	// be combined with Pipe, which takes only one connection.
+	Guarded        bool
 	Args           []string
 	StartupTimeout time.Duration
 	Stdout         io.Writer
@@ -83,6 +90,7 @@ type Process struct {
 
 	waitOnce sync.Once
 	waitErr  error
+	exitedAt time.Time
 	// exited is closed once the browser has exited and been waited for.
 	exited chan struct{}
 	// earlierEndpoint is the DevToolsActivePort found before the browser
@@ -130,7 +138,7 @@ func (p *Process) Wait() error {
 	err := p.reap()
 	if p.temporary {
 		// Close removes it again and reports the error if this failed.
-		_ = removeProfile(p.userDataDir)
+		_ = p.removeProfile()
 	}
 	return err
 }
@@ -139,6 +147,7 @@ func (p *Process) Wait() error {
 func (p *Process) reap() error {
 	p.waitOnce.Do(func() {
 		p.waitErr = p.cmd.Wait()
+		p.exitedAt = time.Now()
 		close(p.exited)
 	})
 	return p.waitErr
@@ -175,7 +184,7 @@ func (p *Process) Close() error {
 		}
 	}
 	if p.temporary {
-		if err := removeProfile(p.userDataDir); err != nil && closeErr == nil {
+		if err := p.removeProfile(); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("remove temporary browser profile: %w", err)
 		}
 	}
@@ -266,6 +275,16 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if opts.Pipe && runtime.GOOS == "windows" {
 		return nil, fmt.Errorf("start browser process: %w", ErrPipeUnsupported)
 	}
+	if opts.Guarded {
+		if opts.Pipe {
+			return nil, errors.New("start browser process: Guarded cannot be used with Pipe")
+		}
+		args, err := guardedArgs(opts.Args)
+		if err != nil {
+			return nil, err
+		}
+		opts.Args = args
+	}
 	executable, err := l.executable(opts.ExecutablePath)
 	if err != nil {
 		return nil, err
@@ -284,6 +303,13 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		cleanup()
 		return nil, fmt.Errorf("start browser process: %w", ctxErr)
+	}
+
+	if opts.Guarded {
+		if guardErr := prepareGuardedProfile(profileDir); guardErr != nil {
+			cleanup()
+			return nil, guardErr
+		}
 	}
 
 	args := launchArgs(profileDir, opts)
@@ -515,6 +541,19 @@ func prepareProfile(configured string) (string, bool, error) {
 		return "", false, fmt.Errorf("secure browser profile: %w", err)
 	}
 	return dir, false, nil
+}
+
+// removeProfile removes the profile of a browser that has exited. When a browser
+// crashes or is killed, its other processes end a little later, and one may save
+// its state first, which would bring the profile back.
+func (p *Process) removeProfile() error {
+	for {
+		err := removeProfile(p.userDataDir)
+		if err != nil || p.waitErr == nil || time.Since(p.exitedAt) > lateWrites {
+			return err
+		}
+		time.Sleep(defaultPollInterval)
+	}
 }
 
 // removeProfile retries because on Windows the browser's child processes can

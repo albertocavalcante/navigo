@@ -23,6 +23,14 @@ type Browser struct {
 
 	downloadsMu sync.Mutex
 	downloads   *downloadTracker
+
+	remote launcher.Remote // how to connect again
+
+	guardMu     sync.Mutex
+	guard       *guard
+	guardErr    error         // why the Guard call failed
+	guardReady  chan struct{} // set by the Guard call, closed when it returns
+	guardCancel context.CancelFunc
 }
 
 // ConnectOption customizes [Connect]. With no options, Connect applies the
@@ -73,12 +81,16 @@ func remoteFromOptions(opts []ConnectOption) launcher.Remote {
 // Connect attaches to an existing browser by its DevTools HTTP endpoint or
 // ws/wss URL. The connection lives until ctx ends or the browser is closed.
 func Connect(ctx context.Context, rawURL string, opts ...ConnectOption) (*Browser, error) {
-	conn, version, err := remoteFromOptions(opts).Connect(ctx, rawURL)
+	remote := remoteFromOptions(opts)
+	conn, version, err := remote.Connect(ctx, rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("connect browser: %w", err)
 	}
 
-	return startBrowser(ctx, conn, version), nil
+	browser := startBrowser(ctx, conn, version)
+	browser.remote = remote
+
+	return browser, nil
 }
 
 // ConnectTransport attaches to a browser over an established transport, such
@@ -140,7 +152,14 @@ func (b *Browser) GetVersion(ctx context.Context) (*cdpbrowser.GetVersionResult,
 	return result, nil
 }
 
+// Close ends the connection and leaves the browser running, except after
+// [Browser.Guard], when it closes the browser too. If that fails the connection
+// stays open, because the guard still needs it.
 func (b *Browser) Close() error {
+	if err := b.endGuard(); err != nil {
+		return fmt.Errorf("close browser: %w", err)
+	}
+
 	b.cancel()
 	if err := b.conn.Close(); err != nil {
 		return fmt.Errorf("close browser connection: %w", err)
@@ -163,6 +182,13 @@ func (b *Browser) wait() error {
 
 	err := <-b.done
 	b.waited = true
+
+	if g := b.currentGuard(); g != nil {
+		if lost := g.brokeWith(); lost != nil {
+			return lost
+		}
+	}
+
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return nil
 	}
