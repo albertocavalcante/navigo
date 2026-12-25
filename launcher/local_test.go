@@ -460,11 +460,19 @@ func TestWaitForDevToolsActivePortOutlastsReadErrors(t *testing.T) {
 	}
 	replaced := make(chan error, 1)
 	time.AfterFunc(200*time.Millisecond, func() {
-		if err := os.Remove(file); err != nil {
-			replaced <- err
-			return
+		// Windows refuses both steps while a poll holds the directory open.
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			err := os.RemoveAll(file)
+			if err == nil {
+				err = os.WriteFile(file, []byte("43210\n/devtools/browser/test\n"), 0o600)
+			}
+			if err == nil || time.Now().After(deadline) {
+				replaced <- err
+				return
+			}
+			time.Sleep(time.Millisecond)
 		}
-		replaced <- os.WriteFile(file, []byte("43210\n/devtools/browser/test\n"), 0o600)
 	})
 
 	got, err := waitForDevToolsActivePort(t.Context(), file, 5*time.Second, time.Millisecond)
