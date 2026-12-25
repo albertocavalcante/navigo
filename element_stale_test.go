@@ -2,6 +2,7 @@ package navigo
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -106,8 +107,8 @@ func TestElementFromReplacedDocumentFailsWithLocalChrome(t *testing.T) {
 			mustQuery(ctx, t, page, "#x")
 
 			for action, call := range elementActions(ctx, button, field) {
-				if err := call(); err == nil {
-					t.Errorf("%s on an element of the previous page succeeded", action)
+				if err := call(); !errors.Is(err, ErrStaleReference) {
+					t.Errorf("%s on an element of the previous page = %v, want ErrStaleReference", action, err)
 				}
 			}
 			assertNoEvents(ctx, t, page)
@@ -133,8 +134,8 @@ func TestSnapshotFromReplacedDocumentFailsWithLocalChrome(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, node := range snapshot.InteractiveNodes() {
-				if err := snapshot.Click(ctx, node.Ref); err == nil {
-					t.Errorf("Snapshot.Click(%s %q) on the previous page succeeded", node.Role, node.Name)
+				if err := snapshot.Click(ctx, node.Ref); !errors.Is(err, ErrStaleReference) {
+					t.Errorf("Snapshot.Click(%s %q) on the previous page = %v, want ErrStaleReference", node.Role, node.Name, err)
 				}
 			}
 			assertNoEvents(ctx, t, page)

@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/albertocavalcante/navigo/cdp"
@@ -113,32 +111,13 @@ func (p *Page) WaitForSelector(ctx context.Context, selector string, opts ...Wai
 	}
 }
 
-// documentReplacedMessages are the CDP errors Chrome returns for node IDs,
-// objects and execution contexts that belonged to a replaced document. Their
-// code, -32000, is shared with real failures, so only the text tells them apart.
-var documentReplacedMessages = []string{
-	"Could not find node with given id",
-	"No node with given id found",
-	"Node with given id does not belong to the document",
-	"Cannot find context with specified id",
-	"Could not find object with given id",
-	"Execution context was destroyed",
-	"Inspected target navigated or closed",
-}
+// ErrStaleReference is matched with errors.Is when a call failed because what
+// it referred to is gone, usually because a navigation or reload replaced the
+// document. Elements and handles of that document stay unusable; query again.
+var ErrStaleReference = cdp.ErrStaleReference
 
 func isDocumentReplaced(err error) bool {
-	if errors.Is(err, errNoMainWorldContext) {
-		return true
-	}
-
-	var protocolErr *cdp.Error
-	if !errors.As(err, &protocolErr) || protocolErr.Code != -32000 {
-		return false
-	}
-
-	return slices.ContainsFunc(documentReplacedMessages, func(message string) bool {
-		return strings.Contains(protocolErr.Message, message)
-	})
+	return errors.Is(err, ErrStaleReference)
 }
 
 func validateWaitState(state WaitState) error {
@@ -178,8 +157,7 @@ func releaseTransientElement(ctx context.Context, element *Element) error {
 		return nil
 	}
 
-	// A handle from a replaced document is already gone in the browser.
-	if err := element.Release(ctx); err != nil && !isDocumentReplaced(err) {
+	if err := element.Release(ctx); err != nil {
 		return fmt.Errorf("release transient element handle: %w", err)
 	}
 
