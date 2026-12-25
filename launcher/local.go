@@ -25,6 +25,7 @@ const (
 	defaultPollInterval   = 50 * time.Millisecond
 	// A browser that has only just started can take seconds to answer.
 	closeRequestTimeout = 5 * time.Second
+	removeTimeout       = 5 * time.Second
 )
 
 // Local launches a system-installed Chromium browser with a dedicated CDP
@@ -120,7 +121,7 @@ func (p *Process) Close() error {
 		}
 	}
 	if p.temporary {
-		if err := os.RemoveAll(p.userDataDir); err != nil && closeErr == nil {
+		if err := removeProfile(p.userDataDir); err != nil && closeErr == nil {
 			closeErr = fmt.Errorf("remove temporary browser profile: %w", err)
 		}
 	}
@@ -304,6 +305,19 @@ func prepareProfile(configured string) (string, bool, error) {
 	return dir, false, nil
 }
 
+// removeProfile retries because on Windows the browser's child processes can
+// hold profile files for a moment after the main process has exited.
+func removeProfile(dir string) error {
+	deadline := time.Now().Add(removeTimeout)
+	for {
+		err := os.RemoveAll(dir)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(defaultPollInterval)
+	}
+}
+
 func launchArgs(profileDir string, opts Options) []string {
 	args := []string{
 		"--remote-debugging-port=0",
@@ -385,7 +399,7 @@ func parseDevToolsActivePort(data []byte) (string, error) {
 	return "http://127.0.0.1:" + strconv.Itoa(port), nil
 }
 
-// isProcessGone reports that signalling or killing the process needs no
+// isProcessGone reports that signaling or killing the process needs no
 // further action. Once Wait has released the handle, Windows reports EINVAL
 // instead of os.ErrProcessDone.
 func isProcessGone(err error) bool {
