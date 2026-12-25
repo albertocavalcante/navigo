@@ -95,7 +95,7 @@ func TestSessionCallRoutesBySessionID(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-runErr
+	awaitRunEnd(t, runErr)
 }
 
 func TestSessionSubscribeReceivesEvents(t *testing.T) {
@@ -124,7 +124,7 @@ func TestSessionSubscribeReceivesEvents(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-runErr
+	awaitRunEnd(t, runErr)
 }
 
 func TestSessionUnsubscribeIsSafeDuringPublish(t *testing.T) {
@@ -324,7 +324,7 @@ func TestDetachFromTargetCallRemovesSession(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-runErr
+	awaitRunEnd(t, runErr)
 	close(transport.sends)
 }
 

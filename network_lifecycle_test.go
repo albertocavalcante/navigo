@@ -150,7 +150,7 @@ func TestObserveNetworkActivationFailureReturnsNoObserver(t *testing.T) {
 	go func() { done <- conn.Run(context.Background()) }()
 	defer func() {
 		_ = conn.Close()
-		<-done
+		awaitRunEnd(t, done)
 	}()
 
 	type result struct {

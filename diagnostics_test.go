@@ -64,7 +64,7 @@ func TestPageObserveLog(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageObserveLogSharesEnable(t *testing.T) {
@@ -137,7 +137,7 @@ func TestPageObserveLogSharesEnable(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageClearLog(t *testing.T) {
@@ -171,5 +171,5 @@ func TestPageClearLog(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }

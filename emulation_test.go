@@ -62,7 +62,7 @@ func TestPageSetViewport(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageSetUserAgent(t *testing.T) {
@@ -109,7 +109,7 @@ func TestPageSetUserAgent(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageSetTimezoneAndGeolocationAndCPU(t *testing.T) {
@@ -183,7 +183,7 @@ func TestPageSetTimezoneAndGeolocationAndCPU(t *testing.T) {
 	}
 
 	_ = conn.Close()
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageSetViewportAndCPUValidation(t *testing.T) {

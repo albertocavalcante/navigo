@@ -54,7 +54,7 @@ func TestPageObserveConsole(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }
 
 func TestPageObserveExceptions(t *testing.T) {
@@ -99,5 +99,5 @@ func TestPageObserveExceptions(t *testing.T) {
 	if err := conn.Close(); err != nil {
 		t.Fatalf("conn.Close() error = %v", err)
 	}
-	<-done
+	awaitRunEnd(t, done)
 }
