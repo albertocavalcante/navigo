@@ -305,6 +305,37 @@ func TestProcessExitOnItsOwnRemovesTemporaryProfile(t *testing.T) {
 	}
 }
 
+func TestLocalLaunchKeepsProfileWhenWrapperExitsDuringStartup(t *testing.T) {
+	// Stands for a wrapper that exits at once, leaving its browser to report
+	// the endpoint a little later.
+	written := make(chan error, 1)
+	local := Local{
+		CommandContext: func(ctx context.Context, _ string, args ...string) *exec.Cmd {
+			var profileDir string
+			for _, arg := range args {
+				if dir, found := strings.CutPrefix(arg, "--user-data-dir="); found {
+					profileDir = dir
+				}
+			}
+			time.AfterFunc(500*time.Millisecond, func() {
+				written <- os.WriteFile(filepath.Join(profileDir, "DevToolsActivePort"), []byte("43210\n/devtools/browser/test\n"), 0o600)
+			})
+			return exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+		},
+		PollInterval: time.Millisecond,
+	}
+	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], StartupTimeout: 5 * time.Second})
+	if writeErr := <-written; writeErr != nil {
+		t.Fatalf("write DevToolsActivePort: %v", writeErr)
+	}
+	if err != nil {
+		t.Fatalf("Launch() error = %v", err)
+	}
+	if err := process.Close(); err != nil {
+		t.Errorf("Close() error = %v", err)
+	}
+}
+
 func TestLocalChromeOutlivesLaunchContext(t *testing.T) {
 	if os.Getenv("NAVIGO_TEST_CHROME") != "1" {
 		t.Skip("set NAVIGO_TEST_CHROME=1 to run against a local Chrome")
