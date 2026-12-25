@@ -20,6 +20,7 @@ type Conn struct {
 
 	pendingMu sync.Mutex
 	pending   map[responseKey]chan response
+	stopped   error // why Run returned; guarded by pendingMu
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*Session
@@ -171,6 +172,12 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) send(ctx context.Context, msg message) error {
+	// The caller has registered for the response already, so a Run that ends
+	// after this check still fails it.
+	if err := c.stopCause(); err != nil {
+		return fmt.Errorf("CDP connection stopped: %w", err)
+	}
+
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("marshal CDP message: %w", err)
@@ -227,10 +234,18 @@ func (c *Conn) failPending(err error) {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
 
+	c.stopped = err
 	for key, ch := range c.pending {
 		delete(c.pending, key)
 		ch <- response{err: err}
 	}
+}
+
+func (c *Conn) stopCause() error {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+
+	return c.stopped
 }
 
 func (c *Conn) closeSessions() {
