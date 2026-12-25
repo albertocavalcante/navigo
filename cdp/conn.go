@@ -158,7 +158,23 @@ func (c *Conn) removeSession(id string) {
 	c.sessionsMu.Unlock()
 
 	if ok {
+		session.detached.Store(true)
+		c.failDetached(id)
 		session.closeSubscribers()
+	}
+}
+
+// failDetached answers the pending commands of a detached session, which Chrome
+// never will.
+func (c *Conn) failDetached(sessionID string) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+
+	for key, ch := range c.pending {
+		if key.sessionID == sessionID {
+			delete(c.pending, key)
+			ch <- response{err: ErrSessionDetached}
+		}
 	}
 }
 

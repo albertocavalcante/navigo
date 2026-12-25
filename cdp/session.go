@@ -22,6 +22,8 @@ type Session struct {
 	subscribers map[int]*subscriber
 	nextID      int
 	closed      bool // set when the session is removed or the connection ends
+
+	detached atomic.Bool // set when the session is removed
 }
 
 type subscriber struct {
@@ -68,6 +70,11 @@ func (s *Session) Call(ctx context.Context, method string, params any, result an
 	key := responseKey{id: envelope.ID, sessionID: s.id}
 	s.conn.registerPending(key, responseCh)
 	defer s.conn.unregisterPending(key)
+
+	// Checked after registering: a later detach finds the command pending.
+	if s.detached.Load() {
+		return fmt.Errorf("send CDP command %s: %w", method, ErrSessionDetached)
+	}
 
 	if err := s.conn.send(ctx, envelope); err != nil {
 		return fmt.Errorf("send CDP command %s: %w", method, err)
