@@ -29,6 +29,8 @@ type Page struct {
 	keyboard  Keyboard
 	// nodeIDs is held while node IDs are in use; see lockNodeIDs.
 	nodeIDs chan struct{}
+	// fileChooser is held while file dialogs are intercepted.
+	fileChooser chan struct{}
 
 	closeOnce sync.Once
 	closeErr  error
