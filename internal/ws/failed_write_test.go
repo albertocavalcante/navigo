@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -19,6 +22,10 @@ func pipeConn(t *testing.T) (*Conn, net.Conn) {
 	t.Helper()
 
 	client, server := net.Pipe()
+	// A Send that gives up before writing anything must not hang the peer's read.
+	if err := server.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set peer read deadline: %v", err)
+	}
 	t.Cleanup(func() {
 		_ = client.Close()
 		_ = server.Close()
@@ -267,50 +274,149 @@ func TestRestoreLeavesNoDeadlineAfterCancel(t *testing.T) {
 	}
 }
 
+// Close lands while senders and a reader, with its pongs, are using a healthy
+// connection.
 func TestConcurrentSendReadClose(t *testing.T) {
 	t.Parallel()
 
-	conn, server := pipeConn(t)
-	go func() { _, _ = io.Copy(io.Discard, server) }()
-	go func() {
-		for {
-			if _, err := server.Write(serverFrame(true, opcodePing, []byte("p"))); err != nil {
-				return
+	for range 20 {
+		conn, server := pipeConn(t)
+		go func() { _, _ = io.Copy(io.Discard, server) }()
+		go func() {
+			for {
+				if _, err := server.Write(serverFrame(true, opcodePing, []byte("p"))); err != nil {
+					return
+				}
+				if _, err := server.Write(serverFrame(true, opcodeText, []byte("m"))); err != nil {
+					return
+				}
 			}
-			if _, err := server.Write(serverFrame(true, opcodeText, []byte("m"))); err != nil {
-				return
-			}
-		}
-	}()
+		}()
 
-	var wg sync.WaitGroup
-	for range 4 {
+		done, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		var wg sync.WaitGroup
+		sent := make(chan struct{}, 1)
+		for range 4 {
+			wg.Go(func() {
+				for i := 0; ; i++ {
+					ctx := context.Background()
+					if i%3 == 2 {
+						ctx = done // gives up without harming the connection
+					}
+
+					err := conn.Send(ctx, []byte("x"))
+					switch {
+					case err == nil:
+						select {
+						case sent <- struct{}{}:
+						default:
+						}
+					case !errors.Is(err, context.Canceled):
+						return
+					}
+				}
+			})
+		}
 		wg.Go(func() {
-			for i := 0; ; i++ {
-				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%3)*time.Millisecond)
-				err := conn.Send(ctx, []byte("x"))
-				cancel()
-				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			for {
+				if _, err := conn.Read(context.Background()); err != nil {
 					return
 				}
 			}
 		})
+
+		select {
+		case <-sent:
+		case <-time.After(3 * time.Second):
+			t.Fatal("nothing was sent")
+		}
+		if err := conn.failure(); err != nil {
+			t.Fatalf("connection failed before Close: %v", err)
+		}
+
+		_ = within(t, "Close", async(conn.Close))
+		_ = within(t, "senders and reader", async(func() error {
+			wg.Wait()
+			return nil
+		}))
 	}
-	wg.Go(func() {
-		for {
-			if _, err := conn.Read(context.Background()); err != nil {
+}
+
+// Over TLS, closing sends close_notify. A failed write must not wait for that to
+// get through a socket the peer has stopped reading.
+func TestSendCancelOverTLSReturnsPromptly(t *testing.T) {
+	t.Parallel()
+
+	// Borrowed for its certificate and a client config that trusts it.
+	certs := httptest.NewTLSServer(http.NotFoundHandler())
+	defer certs.Close()
+
+	clientConfig := certs.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	clientConfig.ServerName = "example.com"
+
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: certs.TLS.Certificates, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	payload := bytes.Repeat([]byte("a"), 16<<20)
+
+	for i := range 8 {
+		release := make(chan struct{})
+		receiving := make(chan struct{})
+
+		// The peer takes the first bytes of the frame, then stops reading.
+		go func() {
+			peer, err := listener.Accept()
+			if err != nil {
 				return
 			}
+			defer func() { _ = peer.Close() }()
+
+			if _, err := io.ReadFull(peer, make([]byte, 100)); err != nil {
+				return
+			}
+			close(receiving)
+			<-release
+		}()
+
+		raw, err := tls.Dial("tcp", listener.Addr().String(), clientConfig)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
 		}
-	})
+		conn := newConn(raw, bufio.NewReader(raw), defaultLimits())
 
-	time.Sleep(50 * time.Millisecond)
-	_ = conn.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		send := async(func() error { return conn.Send(ctx, payload) })
 
-	done := make(chan error, 1)
-	go func() {
-		wg.Wait()
-		done <- nil
-	}()
-	_ = within(t, "senders and reader", done)
+		select {
+		case <-receiving:
+		case <-time.After(5 * time.Second):
+			t.Fatal("peer received nothing")
+		}
+		time.Sleep(50 * time.Millisecond) // let the socket buffers fill
+
+		start := time.Now()
+		cancel()
+
+		select {
+		case err = <-send:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Send did not return")
+		}
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Send() error = %v, want a write timeout", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Fatalf("iteration %d: Send and Close took %v after cancel", i, took)
+		}
+
+		close(release)
+	}
 }

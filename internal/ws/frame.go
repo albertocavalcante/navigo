@@ -107,18 +107,32 @@ func readPayload(r io.Reader, n int64) ([]byte, error) {
 }
 
 func writeClientFrame(w io.Writer, opcode byte, payload []byte) error {
-	header, maskKey, err := buildHeader(opcode, len(payload), true)
+	out, err := buildClientFrame(opcode, payload)
 	if err != nil {
 		return err
 	}
 
-	// One Write per frame keeps frames contiguous on the wire.
+	return writeFrameBytes(w, out)
+}
+
+// buildClientFrame returns the masked frame, header and payload together.
+func buildClientFrame(opcode byte, payload []byte) ([]byte, error) {
+	header, maskKey, err := buildHeader(opcode, len(payload), true)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]byte, 0, len(header)+len(payload))
 	out = append(out, header...)
 	out = append(out, payload...)
 	maskPayload(out[len(header):], maskKey)
 
-	if _, err := w.Write(out); err != nil {
+	return out, nil
+}
+
+func writeFrameBytes(w io.Writer, frame []byte) error {
+	// One Write per frame keeps frames contiguous on the wire.
+	if _, err := w.Write(frame); err != nil {
 		return fmt.Errorf("write websocket frame: %w", err)
 	}
 

@@ -3,6 +3,7 @@ package ws
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -80,9 +81,16 @@ func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) erro
 		return ErrClosed
 	}
 
+	// Built before the last look at ctx: masking a large payload takes long
+	// enough for ctx to end, which is harmless while nothing has been written.
+	out, err := buildClientFrame(opcode, payload)
+	if err != nil {
+		return err
+	}
+
 	// Checked before the socket is touched: once a write starts, any error is
 	// fatal. A deadline can pass shortly before ctx.Err reports it.
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
@@ -97,7 +105,7 @@ func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) erro
 
 	// The number of bytes written cannot be trusted to tell whether the stream
 	// is intact (TLS does not report a partial record), so any error is fatal.
-	if err := writeClientFrame(c.conn, opcode, payload); err != nil {
+	if err := writeFrameBytes(c.conn, out); err != nil {
 		return c.fail(err)
 	}
 
@@ -166,6 +174,11 @@ func (c *Conn) fail(err error) error {
 	err = c.failed
 	c.failMu.Unlock()
 
+	// Over TLS, Close first sends close_notify and can wait seconds for a peer
+	// that stopped reading. Closing the socket underneath skips that.
+	if tlsConn, ok := c.conn.(*tls.Conn); ok {
+		_ = tlsConn.NetConn().Close()
+	}
 	_ = c.conn.Close()
 
 	return err
