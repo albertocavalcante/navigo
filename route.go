@@ -277,18 +277,24 @@ func (p *Page) ensureRouteLoop() error {
 
 	// A dropped Fetch.requestPaused would leave its request hanging.
 	events, cancel := p.session.SubscribeLossless()
+	routeCtx, routeCancel := context.WithCancel(context.Background())
 	p.mu.Lock()
-	p.routeCancel = cancel
+	p.routeCancel = func() {
+		routeCancel() // abandons a call the loop is waiting on
+		cancel()
+	}
 	p.mu.Unlock()
 
 	go func() {
 		defer close(done)
 		defer cancel()
-
-		routeCtx, routeCancel := context.WithCancel(context.Background())
 		defer routeCancel()
 
 		for event := range events {
+			// A stopped loop must not take requests that belong to its successor.
+			if routeCtx.Err() != nil {
+				return
+			}
 			if event.Method != cdpfetch.EventRequestPaused {
 				continue
 			}
@@ -336,14 +342,19 @@ func (p *Page) stopRoutes(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	<-done
 
+	// Forget the loop first: a canceled one ends by itself, even if ctx is done.
 	p.mu.Lock()
 	p.routeCancel = nil
 	p.routeDone = nil
 	p.mu.Unlock()
 
-	return nil
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("route request: wait for route loop: %w", ctx.Err())
+	}
 }
 
 // closeRoutes is stopRoutes for Page.Close.

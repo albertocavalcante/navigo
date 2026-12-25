@@ -202,3 +202,45 @@ func replyOK(transport *fakeTransport, id int) {
 func replyError(transport *fakeTransport, id int) {
 	replyWith(transport, id, `"error":{"code":-32000,"message":"refused"}`)
 }
+
+const pausedUnrouted = `{"method":"Fetch.requestPaused","params":{"requestId":"fetch-1","request":{"url":"https://b.test/","method":"GET","headers":{},"initialPriority":"High","referrerPolicy":"origin"},"frameId":"frame-1","resourceType":"XHR"}}`
+
+// The route loop continues unmatched requests itself, and Chrome may not answer.
+func TestPageCloseDoesNotWaitForAnUnansweredContinue(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newTargetTestPage(t)
+
+	route := startRoute(page, "*a.test/*")
+	replyOK(transport, awaitSent(t, transport, cdpfetch.CommandEnable))
+	awaitRoute(t, route)
+	transport.reads <- []byte(pausedUnrouted)
+	awaitSent(t, transport, cdpfetch.CommandContinueRequest) // never answered
+
+	closed := closeAsync(context.Background(), page)
+	replyOK(transport, awaitSent(t, transport, cdpfetch.CommandDisable))
+	replyOK(transport, awaitSent(t, transport, cdptarget.CommandDetachFromTarget))
+	replyWith(transport, awaitSent(t, transport, cdptarget.CommandCloseTarget), `"result":{"success":true}`)
+
+	if err := awaitErr(t, closed); err != nil {
+		t.Fatalf("page.Close() error = %v", err)
+	}
+}
+
+// Canceling the loop's calls cannot free every send, so the wait is bounded too.
+func TestStopRoutesStopsWaitingForTheRouteLoopWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	page := &Page{routeDone: make(chan struct{})} // a loop that does not end
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- page.stopRoutes(ctx) }()
+
+	if err := awaitErr(t, stopped); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("stopRoutes() error = %v, want deadline exceeded", err)
+	}
+	if page.routeDone != nil {
+		t.Fatal("the abandoned loop still counts as running")
+	}
+}
