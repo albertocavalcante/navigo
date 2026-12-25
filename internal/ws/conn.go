@@ -113,7 +113,10 @@ func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) erro
 }
 
 // Read returns the next complete text message. A limit or protocol violation
-// by the peer closes the connection and is returned by every later Read.
+// by the peer closes the connection and is returned by every later Read. So does
+// any failure, a ctx that ends included, after part of a message was consumed:
+// the rest of the stream can no longer be parsed. A ctx that ends between
+// messages leaves the connection usable.
 func (c *Conn) Read(ctx context.Context) ([]byte, error) {
 	if err := c.failure(); err != nil {
 		return nil, err
@@ -142,7 +145,8 @@ func (c *Conn) Read(ctx context.Context) ([]byte, error) {
 		}
 
 		err = fmt.Errorf("read websocket frame: %w", err)
-		if isPeerViolation(err) {
+		var cut *cutError
+		if isPeerViolation(err) || errors.As(err, &cut) {
 			return nil, c.fail(err)
 		}
 
@@ -184,6 +188,13 @@ func (c *Conn) fail(err error) error {
 	return err
 }
 
+// cutError marks a failure that left a message partly consumed.
+type cutError struct{ err error }
+
+func (e *cutError) Error() string { return e.err.Error() }
+
+func (e *cutError) Unwrap() error { return e.err }
+
 // readMessage assembles the next text message from r, answering pings through
 // writeFrame. It enforces every limit before allocating for the data.
 func readMessage(r *bufio.Reader, writeFrame func(opcode byte, payload []byte) error, lim limits) ([]byte, error) {
@@ -197,13 +208,26 @@ func readMessage(r *bufio.Reader, writeFrame func(opcode byte, payload []byte) e
 	for {
 		budget := lim.maxMessage - int64(len(message))
 
-		f, err := readFrame(r, budget)
-		if err != nil {
-			if errors.Is(err, io.EOF) && (inMessage || len(message) > 0) {
-				return nil, io.ErrUnexpectedEOF
+		// Peek consumes nothing, so a failure here between messages leaves the
+		// stream where the next call can carry on.
+		if _, err := r.Peek(2); err != nil {
+			if errors.Is(err, io.EOF) && (inMessage || r.Buffered() > 0) {
+				err = io.ErrUnexpectedEOF
+			}
+			if inMessage {
+				err = &cutError{err}
 			}
 
 			return nil, err
+		}
+
+		f, err := readFrame(r, budget)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+
+			return nil, &cutError{err}
 		}
 
 		switch f.opcode {
@@ -216,7 +240,12 @@ func readMessage(r *bufio.Reader, writeFrame func(opcode byte, payload []byte) e
 			switch f.opcode {
 			case opcodePing:
 				if err := writeFrame(opcodePong, f.payload); err != nil {
-					return nil, fmt.Errorf("respond to websocket ping: %w", err)
+					err = fmt.Errorf("respond to websocket ping: %w", err)
+					if inMessage {
+						err = &cutError{err}
+					}
+
+					return nil, err
 				}
 			case opcodeClose:
 				// A close payload is empty or a two-byte status code plus an
