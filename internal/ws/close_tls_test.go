@@ -90,8 +90,13 @@ func TestCloseOverTLSWithFullSocketReturnsPromptly(t *testing.T) {
 			if err := raw.SetWriteDeadline(time.Now().Add(500 * time.Millisecond)); err != nil {
 				t.Fatalf("set deadline: %v", err)
 			}
-			if _, err := raw.Write(make([]byte, 32<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("filling the socket: %v, want a timeout", err)
+			// In pieces, because Windows accepts one send of any size.
+			var full error
+			for chunk, i := make([]byte, 64<<10), 0; full == nil && i < 4096; i++ {
+				_, full = raw.Write(chunk)
+			}
+			if !errors.Is(full, os.ErrDeadlineExceeded) {
+				t.Fatalf("filling the socket: %v, want a timeout", full)
 			}
 			if err := raw.SetWriteDeadline(time.Time{}); err != nil {
 				t.Fatalf("clear deadline: %v", err)
