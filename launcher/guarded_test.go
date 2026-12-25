@@ -81,7 +81,6 @@ func TestPrepareGuardedProfileKeepsPreferences(t *testing.T) {
 
 func TestGuardedRefusesPipe(t *testing.T) {
 	_, err := (Local{}).Launch(t.Context(), Options{Guarded: true, Pipe: true})
-	// Windows refuses any pipe, with another message.
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "pipe") {
 		t.Fatalf("Launch() error = %v, want one about the pipe", err)
 	}
