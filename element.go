@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
 )
 
-// Element is a node of one document. Its methods fail once that document is
-// replaced by a navigation or reload, and after Release. A node removed from
-// its document can still be read and changed, but takes no input.
+// Element is a node found in the page. Its methods fail once a navigation or
+// reload replaces the page's document, and after Release. A node removed from
+// its document, or left behind when only its iframe navigates, can still be
+// read and changed, but takes no input.
 type Element struct {
 	page          *Page
 	handle        *Handle
@@ -74,6 +76,17 @@ func (e *Element) withNodeID(ctx context.Context, use func(cdpdom.NodeID) error)
 	}
 
 	return use(result.NodeID)
+}
+
+// releaseElements releases elements that will not be returned to the caller. It
+// is best effort: there is already an error to report, and ctx may be done.
+func releaseElements(ctx context.Context, elements []*Element) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	for _, element := range elements {
+		_ = element.Release(ctx)
+	}
 }
 
 func (e *Element) Attributes(ctx context.Context) (map[string]string, error) {

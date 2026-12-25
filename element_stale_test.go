@@ -164,3 +164,55 @@ func TestDetachedElementTakesNoInputWithLocalChrome(t *testing.T) {
 	}
 	assertNoEvents(ctx, t, page)
 }
+
+// An iframe that navigates leaves its old nodes like removed ones: the page's
+// document, which they can still be resolved in, has not been replaced.
+func TestElementOfNavigatedFrameTakesNoInputWithLocalChrome(t *testing.T) {
+	ctx, page, site := localStaleSite(t)
+	if _, err := page.Goto(ctx, site+"/b"); err != nil {
+		t.Fatal(err)
+	}
+	// load puts a document into the iframe and records the events it receives.
+	load := func(label string) {
+		t.Helper()
+		if _, err := page.Evaluate(ctx, `new Promise(done => {
+			const frame = document.querySelector("iframe") || document.body.appendChild(document.createElement("iframe"));
+			frame.onload = () => {
+				for (const type of ["mousedown","click","keydown","input","focus"]) {
+					frame.contentWindow.addEventListener(type, e => window.seen.push("frame " + type), true);
+				}
+				done(true);
+			};
+			frame.srcdoc = '<button>`+label+`</button><input>';
+		})`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	element := func(selector string) *Element {
+		t.Helper()
+		handle, err := page.EvaluateHandle(ctx, `document.querySelector("iframe").contentDocument.querySelector("`+selector+`")`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, err := handle.AsElement(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+
+	load("old")
+	button, field := element("button"), element("input")
+	load("new")
+	if _, err := page.Evaluate(ctx, `window.seen.length = 0`); err != nil {
+		t.Fatal(err)
+	}
+
+	actions := elementActions(ctx, button, field)
+	for _, action := range []string{"Focus", "ScrollIntoView", "Click", "Type", "Fill", "Press", "Screenshot"} {
+		if err := actions[action](); err == nil {
+			t.Errorf("%s on an element of the previous frame document succeeded", action)
+		}
+	}
+	assertNoEvents(ctx, t, page)
+}
