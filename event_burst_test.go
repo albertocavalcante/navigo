@@ -95,13 +95,13 @@ func TestRouteResolvesEveryPausedRequestInABurst(t *testing.T) {
 		t.Fatalf("Route() error = %v", err)
 	}
 
-	// Unmatched requests are continued one at a time, so the loop is stuck on
-	// the first reply while the rest arrive.
+	page.mu.Lock() // the route loop is busy while the burst arrives
 	for i := range burst {
 		transport.reads <- fmt.Appendf(nil, `{"method":"Fetch.requestPaused","params":{"requestId":"r%d","request":{"url":"http://b.test/","method":"GET","headers":{},"initialPriority":"High","referrerPolicy":"origin"},"frameId":"frame-1","resourceType":"Document"}}`, i)
 	}
 	var held [][]byte
 	awaitPublished(t, page, transport, func(sent []byte) { held = append(held, sent) })
+	page.mu.Unlock()
 
 	for i := range burst {
 		var sent []byte
