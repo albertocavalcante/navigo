@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
 	cdppage "github.com/albertocavalcante/navigo/cdp/proto/page"
@@ -80,16 +81,17 @@ func absoluteFiles(paths []string) ([]string, error) {
 		if path == "" {
 			return nil, errors.New("empty path")
 		}
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(absolute)
+		// The path as given: the system's reading of it is the one to keep.
+		info, err := os.Stat(path)
 		if err != nil {
 			return nil, err
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("%q is not a regular file", absolute)
+			return nil, fmt.Errorf("%q is not a regular file", path)
+		}
+		absolute, err := absolutePath(path)
+		if err != nil {
+			return nil, err
 		}
 		// Only after the check above: opening a named pipe would block.
 		file, err := os.Open(absolute)
@@ -103,6 +105,33 @@ func absoluteFiles(paths []string) ([]string, error) {
 	}
 
 	return files, nil
+}
+
+// absolutePath is filepath.Abs, but it names the file the system would open.
+// Abs cleans the path as text, so it takes "link/.." for the directory holding
+// link, where the system goes to the parent of the link's target. The name of
+// the file is kept, even if it is a link itself.
+func absolutePath(path string) (string, error) {
+	// Windows itself resolves ".." as text.
+	if runtime.GOOS == "windows" {
+		return filepath.Abs(path)
+	}
+
+	dir, name := filepath.Split(path)
+	if !filepath.IsAbs(dir) {
+		working, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Not filepath.Join, which would clean dir.
+		dir = working + string(filepath.Separator) + dir
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(resolved, name), nil
 }
 
 // WaitForFileChooser calls open, which must do what makes the page open a file
