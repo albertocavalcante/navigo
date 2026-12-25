@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/albertocavalcante/navigo/cdp"
@@ -17,10 +18,11 @@ type logObserverConfig struct {
 }
 
 type LogObserver struct {
-	page   *Page
-	events <-chan LogEvent
-	cancel func()
-	once   sync.Once
+	page    *Page
+	events  <-chan LogEvent
+	cancel  func()
+	once    sync.Once
+	dropped atomic.Uint64
 }
 
 type LogEvent struct {
@@ -58,8 +60,10 @@ func (p *Page) ObserveLog(ctx context.Context, opts ...LogObserverOption) (*LogO
 		return nil, err
 	}
 
-	rawEvents, cancel := p.session.Subscribe(config.buffer)
+	// Lossless, so that every loss happens below, where it is counted.
+	rawEvents, cancel := p.session.SubscribeLossless()
 	decoded := make(chan LogEvent, config.buffer)
+	observer := &LogObserver{page: p, events: decoded, cancel: cancel}
 
 	go func() {
 		defer close(decoded)
@@ -77,19 +81,21 @@ func (p *Page) ObserveLog(ctx context.Context, opts ...LogObserverOption) (*LogO
 			select {
 			case decoded <- logEvent:
 			default:
+				observer.dropped.Add(1)
 			}
 		}
 	}()
 
-	return &LogObserver{
-		page:   p,
-		events: decoded,
-		cancel: cancel,
-	}, nil
+	return observer, nil
 }
 
 func (o *LogObserver) Events() <-chan LogEvent {
 	return o.events
+}
+
+// Dropped reports the entries lost so far because Events was full.
+func (o *LogObserver) Dropped() uint64 {
+	return o.dropped.Load()
 }
 
 func (o *LogObserver) Close() {

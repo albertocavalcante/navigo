@@ -3,6 +3,7 @@ package navigo
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/albertocavalcante/navigo/cdp"
 	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
@@ -15,8 +16,9 @@ type consoleObserverConfig struct {
 }
 
 type ConsoleObserver struct {
-	events <-chan ConsoleEvent
-	cancel func()
+	events  <-chan ConsoleEvent
+	cancel  func()
+	dropped atomic.Uint64
 }
 
 type ConsoleEvent struct {
@@ -34,8 +36,9 @@ type exceptionObserverConfig struct {
 }
 
 type ExceptionObserver struct {
-	events <-chan ExceptionEvent
-	cancel func()
+	events  <-chan ExceptionEvent
+	cancel  func()
+	dropped atomic.Uint64
 }
 
 type ExceptionEvent struct {
@@ -80,8 +83,10 @@ func (p *Page) ObserveConsole(ctx context.Context, opts ...ConsoleObserverOption
 		config.buffer = 0
 	}
 
-	rawEvents, cancel := p.session.Subscribe(config.buffer)
+	// Lossless, so that every loss happens below, where it is counted.
+	rawEvents, cancel := p.session.SubscribeLossless()
 	decoded := make(chan ConsoleEvent, config.buffer)
+	observer := &ConsoleObserver{events: decoded, cancel: cancel}
 
 	go func() {
 		defer close(decoded)
@@ -99,18 +104,21 @@ func (p *Page) ObserveConsole(ctx context.Context, opts ...ConsoleObserverOption
 			select {
 			case decoded <- consoleEvent:
 			default:
+				observer.dropped.Add(1)
 			}
 		}
 	}()
 
-	return &ConsoleObserver{
-		events: decoded,
-		cancel: cancel,
-	}, nil
+	return observer, nil
 }
 
 func (o *ConsoleObserver) Events() <-chan ConsoleEvent {
 	return o.events
+}
+
+// Dropped reports the events lost so far because Events was full.
+func (o *ConsoleObserver) Dropped() uint64 {
+	return o.dropped.Load()
 }
 
 func (o *ConsoleObserver) Close() {
@@ -131,8 +139,10 @@ func (p *Page) ObserveExceptions(ctx context.Context, opts ...ExceptionObserverO
 		config.buffer = 0
 	}
 
-	rawEvents, cancel := p.session.Subscribe(config.buffer)
+	// Lossless, so that every loss happens below, where it is counted.
+	rawEvents, cancel := p.session.SubscribeLossless()
 	decoded := make(chan ExceptionEvent, config.buffer)
+	observer := &ExceptionObserver{events: decoded, cancel: cancel}
 
 	go func() {
 		defer close(decoded)
@@ -150,18 +160,21 @@ func (p *Page) ObserveExceptions(ctx context.Context, opts ...ExceptionObserverO
 			select {
 			case decoded <- exceptionEvent:
 			default:
+				observer.dropped.Add(1)
 			}
 		}
 	}()
 
-	return &ExceptionObserver{
-		events: decoded,
-		cancel: cancel,
-	}, nil
+	return observer, nil
 }
 
 func (o *ExceptionObserver) Events() <-chan ExceptionEvent {
 	return o.events
+}
+
+// Dropped reports the exceptions lost so far because Events was full.
+func (o *ExceptionObserver) Dropped() uint64 {
+	return o.dropped.Load()
 }
 
 func (o *ExceptionObserver) Close() {
