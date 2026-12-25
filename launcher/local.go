@@ -311,8 +311,8 @@ func windowsBrowserCandidates() []string {
 	}
 	var candidates []string
 	for _, install := range installs {
-		// An unset variable would yield a path relative to the working directory.
-		if root := os.Getenv(install.rootEnv); root != "" {
+		// An unset or relative root would name a file under the working directory.
+		if root := os.Getenv(install.rootEnv); filepath.IsAbs(root) {
 			candidates = append(candidates, filepath.Join(append([]string{root}, install.path...)...))
 		}
 	}

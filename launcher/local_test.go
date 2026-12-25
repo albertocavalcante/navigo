@@ -255,9 +255,11 @@ func TestLocalResolveExecutable(t *testing.T) {
 }
 
 func TestBrowserCandidatesWindows(t *testing.T) {
-	t.Setenv("ProgramFiles", `C:\Program Files`)
-	t.Setenv("ProgramFiles(x86)", `C:\Program Files (x86)`)
-	t.Setenv("LocalAppData", `C:\Users\me\AppData\Local`)
+	// Roots must be absolute on whichever host runs the test.
+	programFiles, programFilesX86, localAppData := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("ProgramFiles", programFiles)
+	t.Setenv("ProgramFiles(x86)", programFilesX86)
+	t.Setenv("LocalAppData", localAppData)
 	chrome := func(root string) string {
 		return filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe")
 	}
@@ -265,11 +267,11 @@ func TestBrowserCandidatesWindows(t *testing.T) {
 		return filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe")
 	}
 	want := []string{
-		chrome(`C:\Program Files`),
-		chrome(`C:\Program Files (x86)`),
-		chrome(`C:\Users\me\AppData\Local`),
-		edge(`C:\Program Files (x86)`),
-		edge(`C:\Program Files`),
+		chrome(programFiles),
+		chrome(programFilesX86),
+		chrome(localAppData),
+		edge(programFilesX86),
+		edge(programFiles),
 		"chrome.exe", "msedge.exe", "chromium.exe",
 	}
 	if got := browserCandidates("windows"); !slices.Equal(got, want) {
@@ -277,14 +279,16 @@ func TestBrowserCandidatesWindows(t *testing.T) {
 	}
 }
 
-func TestBrowserCandidatesWindowsWithoutEnvironment(t *testing.T) {
-	for _, name := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
-		t.Setenv(name, "")
-	}
-	// An unset variable must not turn into a path relative to the working directory.
-	want := []string{"chrome.exe", "msedge.exe", "chromium.exe"}
-	if got := browserCandidates("windows"); !slices.Equal(got, want) {
-		t.Fatalf("browserCandidates(windows) = %q, want %q", got, want)
+func TestBrowserCandidatesWindowsWithoutUsableRoots(t *testing.T) {
+	// Neither may turn into a path relative to the working directory.
+	for _, root := range []string{"", "relative"} {
+		for _, name := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
+			t.Setenv(name, root)
+		}
+		want := []string{"chrome.exe", "msedge.exe", "chromium.exe"}
+		if got := browserCandidates("windows"); !slices.Equal(got, want) {
+			t.Errorf("browserCandidates(windows) with root %q = %q, want %q", root, got, want)
+		}
 	}
 }
 
