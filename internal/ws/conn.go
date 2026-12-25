@@ -368,7 +368,17 @@ func sendableCloseCode(code uint16) bool {
 func (c *Conn) Close() error {
 	_ = c.sendClose(nil)
 
+	// Over TLS, Close first sends close_notify and can wait seconds for a peer
+	// that stopped reading. Past the budget, the socket is closed under it.
+	var forced *time.Timer
+	if tlsConn, ok := c.conn.(*tls.Conn); ok {
+		forced = time.AfterFunc(closeWriteBudget, func() { _ = tlsConn.NetConn().Close() })
+	}
+
 	err := c.conn.Close()
+	if forced != nil && !forced.Stop() {
+		return nil // the connection is closed; only the goodbye was lost
+	}
 	if c.failure() != nil {
 		return nil // the failure already closed the connection
 	}
