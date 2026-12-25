@@ -108,3 +108,45 @@ func TestDetachFailsPendingAndLaterCalls(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachedSessionIDStaysDetached(t *testing.T) {
+	t.Parallel()
+
+	transport := newFakeTransport()
+	conn := NewConn(transport)
+	runErr := make(chan error, 1)
+	go func() { runErr <- conn.Run(context.Background()) }()
+
+	conn.Session("gone")
+	transport.reads <- []byte(`{"method":"Target.detachedFromTarget","params":{"sessionId":"gone"}}`)
+	// An id the client never had is not remembered: the peer invents those.
+	transport.reads <- []byte(`{"method":"Target.detachedFromTarget","params":{"sessionId":"invented"}}`)
+	done := make(chan error, 1)
+	go func() { done <- conn.RootSession().Call(context.Background(), "Test.sync", nil, nil) }()
+	transport.reads <- fmt.Appendf(nil, `{"id":%d,"result":{}}`, sentMessage(t, transport).ID)
+	if err := callResult(t, done); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	session := conn.Session("gone")
+	events, cancel := session.Subscribe(1)
+	defer cancel()
+	select {
+	case <-events:
+	default:
+		t.Error("subscription of a detached session stayed open")
+	}
+	go func() { done <- session.Call(context.Background(), "Page.enable", nil, nil) }()
+	if err := callResult(t, done); !errors.Is(err, ErrSessionDetached) {
+		t.Errorf("Call() error = %v, want ErrSessionDetached", err)
+	}
+	if _, ok := conn.lookupSession("gone"); ok {
+		t.Error("the detached session is back in the table")
+	}
+	if _, ok := conn.detached["invented"]; ok {
+		t.Error("an unknown id was remembered")
+	}
+
+	_ = conn.Close()
+	awaitRunEnd(t, runErr)
+}

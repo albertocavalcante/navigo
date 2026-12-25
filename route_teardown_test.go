@@ -244,3 +244,20 @@ func TestStopRoutesStopsWaitingForTheRouteLoopWithItsContext(t *testing.T) {
 		t.Fatal("the abandoned loop still counts as running")
 	}
 }
+
+// A page closed by its own script, or detached elsewhere, is already released.
+func TestPageCloseOfAnAlreadyGoneTargetSucceeds(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newTargetTestPage(t)
+
+	closed := closeAsync(context.Background(), page)
+	replyWith(transport, awaitSent(t, transport, cdptarget.CommandDetachFromTarget),
+		`"error":{"code":-32602,"message":"No session with given id"}`)
+	replyWith(transport, awaitSent(t, transport, cdptarget.CommandCloseTarget),
+		`"error":{"code":-32602,"message":"No target with given id found"}`)
+
+	if err := awaitErr(t, closed); err != nil {
+		t.Fatalf("page.Close() error = %v", err)
+	}
+}

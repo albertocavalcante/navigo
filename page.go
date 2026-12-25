@@ -216,7 +216,8 @@ func (p *Page) releaseTarget(ctx context.Context) error {
 		detachCtx, cancel := teardownContext(ctx)
 		defer cancel()
 
-		if err := cdptarget.DetachFromTarget().WithSessionID(p.sessionID).Do(detachCtx, root); err != nil {
+		err := cdptarget.DetachFromTarget().WithSessionID(p.sessionID).Do(detachCtx, root)
+		if err != nil && !isGone(err, "No session with given id") {
 			detachErr = fmt.Errorf("close page: detach target session: %w", err)
 		}
 	}
@@ -227,6 +228,7 @@ func (p *Page) releaseTarget(ctx context.Context) error {
 
 		result, err := cdptarget.CloseTarget(p.targetID).Do(closeCtx, root)
 		switch {
+		case isGone(err, "No target with given id found"):
 		case err != nil:
 			closeErr = fmt.Errorf("close page: close target: %w", err)
 		case result != nil && !result.Success:
@@ -235,6 +237,15 @@ func (p *Page) releaseTarget(ctx context.Context) error {
 	}
 
 	return errors.Join(routeErr, detachErr, closeErr)
+}
+
+// isGone reports whether Chrome refused a teardown call because what it was to
+// release no longer exists. The code is shared, so the message tells.
+func isGone(err error, message string) bool {
+	var protocolErr *cdp.Error
+
+	return errors.As(err, &protocolErr) && protocolErr.Code == -32602 &&
+		strings.Contains(protocolErr.Message, message)
 }
 
 func (p *Page) isClosed() bool {
