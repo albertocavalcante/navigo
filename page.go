@@ -231,29 +231,37 @@ func (p *Page) isClosed() bool {
 }
 
 func (p *Page) Navigate(ctx context.Context, url string) (*cdppage.NavigateResult, error) {
+	result, _, err := p.navigate(ctx, url)
+	return result, err
+}
+
+// navigate also returns the record it stored as the last navigation. Callers
+// use that copy, because events and later navigations change the stored one.
+func (p *Page) navigate(ctx context.Context, url string) (*cdppage.NavigateResult, navigationRecord, error) {
 	p.mu.Lock()
 	startSeq := p.eventSeq
 	p.mu.Unlock()
 
 	result, err := cdppage.Navigate(url).Do(ctx, p.session)
 	if err != nil {
-		return nil, fmt.Errorf("navigate page: %w", err)
+		return nil, navigationRecord{}, fmt.Errorf("navigate page: %w", err)
 	}
 
 	if result.ErrorText != "" {
-		return nil, fmt.Errorf("navigate page: %s", result.ErrorText)
+		return nil, navigationRecord{}, fmt.Errorf("navigate page: %s", result.ErrorText)
 	}
 
-	p.mu.Lock()
-	p.lastNavigation = navigationRecord{
+	record := navigationRecord{
 		frameID:  string(result.FrameID),
 		loaderID: string(result.LoaderID),
 		startSeq: startSeq,
 		sameDoc:  result.LoaderID == "",
 	}
+	p.mu.Lock()
+	p.lastNavigation = record
 	p.mu.Unlock()
 
-	return result, nil
+	return result, record, nil
 }
 
 func (p *Page) Goto(ctx context.Context, url string, opts ...GotoOption) (*cdppage.NavigateResult, error) {
@@ -268,12 +276,12 @@ func (p *Page) Goto(ctx context.Context, url string, opts ...GotoOption) (*cdppa
 	}
 	defer p.removeWaiter(waiterID)
 
-	result, err := p.Navigate(ctx, url)
+	result, record, err := p.navigate(ctx, url)
 	if err != nil {
 		return nil, err
 	}
 
-	p.attachWaiterToNavigation(waiterID, waiter, p.lastNavigation, config.waitUntil)
+	p.attachWaiterToNavigation(waiterID, waiter, record, config.waitUntil)
 	if err := p.awaitNavigationWait(ctx, waiter); err != nil {
 		return nil, err
 	}
