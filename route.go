@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/albertocavalcante/navigo/cdp"
 	cdpfetch "github.com/albertocavalcante/navigo/cdp/proto/fetch"
 )
 
@@ -328,7 +329,9 @@ func (p *Page) stopRoutes(ctx context.Context) error {
 	}
 
 	if p.session != nil {
-		if err := cdpfetch.Disable().Do(ctx, p.session); err != nil {
+		// A detached session took its interception with it.
+		err := cdpfetch.Disable().Do(ctx, p.session)
+		if err != nil && !errors.Is(err, cdp.ErrSessionDetached) {
 			return fmt.Errorf("route request: disable fetch domain: %w", err)
 		}
 	}

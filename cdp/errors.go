@@ -50,3 +50,7 @@ func (e *Error) Is(target error) bool {
 		return strings.Contains(e.Message, message)
 	})
 }
+
+// ErrSessionDetached is matched by errors.Is when a command cannot be answered
+// because its session was detached from the target.
+var ErrSessionDetached = errors.New("cdp session detached")
