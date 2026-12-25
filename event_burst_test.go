@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	cdpbrowser "github.com/albertocavalcante/navigo/cdp/proto/browser"
 	cdpfetch "github.com/albertocavalcante/navigo/cdp/proto/fetch"
 	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
 )
@@ -124,5 +125,65 @@ func TestRouteResolvesEveryPausedRequestInABurst(t *testing.T) {
 			t.Fatalf("sent %s, want %s", msg.Method, cdpfetch.CommandContinueRequest)
 		}
 		transport.reads <- fmt.Appendf(nil, `{"id":%d,"result":{}}`, msg.ID)
+	}
+}
+
+func TestDownloadWatcherKeepsCompletionThroughEventBurst(t *testing.T) {
+	t.Parallel()
+
+	browser, transport := newFakeBrowser(t)
+	enableDownloadsFake(t, browser, transport, t.TempDir())
+	tracker := browser.currentDownloads()
+
+	tracker.mu.Lock() // the watcher is busy while the burst arrives
+	sendBegin(transport, "g1", "a.bin")
+	for i := range 2 * burst {
+		sendProgress(transport, "g1", "inProgress", i, 1000)
+	}
+	sendProgress(transport, "g1", "completed", 1000, 1000)
+	page := &Page{session: browser.conn.RootSession()}
+	awaitPublished(t, page, transport, func(sent []byte) { t.Fatalf("unexpected request %s", sent) })
+	tracker.mu.Unlock()
+
+	waitTracked(t, browser, "g1", cdpbrowser.DownloadProgressStateCompleted)
+}
+
+func TestGuardSignInSeesSignInPageAfterEventBurst(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newWaitTestPage(t)
+	type guardResult struct {
+		ctx     context.Context
+		release context.CancelFunc
+		err     error
+	}
+	guarded := make(chan guardResult, 1)
+	go func() {
+		ctx, release, err := page.GuardSignIn(context.Background(), MustNewSignInDetector())
+		guarded <- guardResult{ctx, release, err}
+	}()
+	const evaluated = `{"result":{"type":"string","value":"https://a.test/home"}}`
+	serveScript(t, transport, []scriptedReply{
+		{method: cdpruntime.CommandEvaluate, result: evaluated},
+		{method: cdpruntime.CommandEvaluate, result: evaluated},
+	})
+	guard := <-guarded
+	if guard.err != nil {
+		t.Fatalf("GuardSignIn() error = %v", guard.err)
+	}
+	defer guard.release()
+
+	page.mu.Lock() // decoding a same-document navigation needs it
+	for i := range burst {
+		transport.reads <- fmt.Appendf(nil, `{"method":"Page.navigatedWithinDocument","params":{"frameId":"frame-1","url":"https://a.test/home#%d","navigationType":"fragment"}}`, i)
+	}
+	transport.reads <- []byte(`{"method":"Page.frameNavigated","params":{"frame":{"id":"frame-1","loaderId":"l","url":"https://a.test/login","domainAndRegistry":"","securityOrigin":"","mimeType":"text/html","secureContextType":"Secure","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]}}}`)
+	awaitPublished(t, page, transport, func(sent []byte) { t.Fatalf("unexpected request %s", sent) })
+	page.mu.Unlock()
+
+	select {
+	case <-guard.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the navigation to the sign-in page was missed")
 	}
 }

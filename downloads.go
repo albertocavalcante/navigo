@@ -42,7 +42,6 @@ var (
 const (
 	maxDownloadNameBytes = 200
 	maxCollisionTries    = 10000
-	downloadEventBuffer  = 256
 )
 
 // DownloadOptions tunes [Browser.WaitForDownload]. The zero value waits until
@@ -194,7 +193,8 @@ func (b *Browser) EnableDownloads(ctx context.Context, dir string) error {
 		cancel func()
 	)
 	if b.downloads == nil {
-		events, cancel = root.Subscribe(downloadEventBuffer)
+		// A dropped event could leave a finished download looking unfinished.
+		events, cancel = root.SubscribeLossless()
 	}
 
 	call := cdpbrowser.SetDownloadBehavior(cdpbrowser.SetDownloadBehaviorParamsBehaviorAllowAndName).
