@@ -78,3 +78,35 @@ func TestSubscribeLosslessOnEndedSessionIsClosed(t *testing.T) {
 		t.Fatal("channel is open, want closed")
 	}
 }
+
+func TestSubscribeDrainedCancelKeepsTheQueue(t *testing.T) {
+	t.Parallel()
+
+	session := NewConn(newFakeTransport()).Session("s")
+	events, cancel := session.SubscribeDrained()
+	for range 100 {
+		session.publish(Event{Method: "Test.event"})
+	}
+	cancel()
+	session.publish(Event{Method: "Test.late"})
+
+	count := 0
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				if count != 100 {
+					t.Fatalf("received %d events, want 100", count)
+				}
+				return
+			}
+			if event.Method != "Test.event" {
+				t.Fatalf("received %s after cancel", event.Method)
+			}
+			count++
+		case <-deadline:
+			t.Fatalf("channel still open after %d events", count)
+		}
+	}
+}

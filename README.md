@@ -38,6 +38,10 @@ Explicit `Close()` reports `context.Canceled` unless a queued decode fails first
 or the observer already finished. Ordinary source closure leaves `Err()` nil.
 These counters only cover the lifetime of this subscription.
 
+`ObserveLog`, `ObserveConsole` and `ObserveExceptions` have `Dropped()`, the
+number of events lost so far because a slow reader left the output queue full.
+`Close()` stops new events; drain `Events()` to get those already received.
+
 ### Verify a local Chrome run
 
 With Chrome or Chromium installed, run the opt-in integration tests from
