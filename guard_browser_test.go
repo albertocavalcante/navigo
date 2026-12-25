@@ -528,6 +528,32 @@ func TestGuardClosesBrowserWhenItsTabIsLost(t *testing.T) {
 	}
 }
 
+const registerAndLeave = `navigator.serviceWorker.register("/service.js").then(() => navigator.serviceWorker.ready).then(() => 1)`
+
+// stopServiceWorkers ends the running ones, which are not listed as open then.
+func stopServiceWorkers(ctx context.Context, t *testing.T, browser *Browser) {
+	t.Helper()
+	root := browser.conn.RootSession()
+	for range 100 {
+		listed, err := cdptarget.GetTargets().WithFilter(cdptarget.TargetFilter{{}}).Do(ctx, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		running := 0
+		for _, info := range listed.TargetInfos {
+			if info.Type == "service_worker" && strings.HasPrefix(info.URL, "http") {
+				running++
+				_, _ = cdptarget.CloseTarget(info.TargetID).Do(ctx, root)
+			}
+		}
+		if running == 0 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("the service worker is still running")
+}
+
 func TestGuardClosesBrowserWhenItCannotBeSet(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -537,12 +563,15 @@ func TestGuardClosesBrowserWhenItCannotBeSet(t *testing.T) {
 	for name, tt := range map[string]struct {
 		ctx     context.Context
 		options launcher.Options
-		website bool
+		before  string // what the page does before the Guard call
+		noRule  bool
 		want    string
 	}{
-		"website open":  {short, launcher.Options{}, true, "/lib.js"},
-		"context ended": {canceled, launcher.Options{}, false, "canceled"},
-		"not prepared":  {short, launcher.Options{Args: []string{"unguarded"}}, false, "Options.Guarded"},
+		"website open":   {ctx: short, before: "1", want: "/lib.js"},
+		"service worker": {ctx: short, before: registerAndLeave, want: "service worker"},
+		"context ended":  {ctx: canceled, want: "canceled"},
+		"not prepared":   {ctx: short, options: launcher.Options{Args: []string{"unguarded"}}, want: "Options.Guarded"},
+		"no rule":        {ctx: short, noRule: true, want: "nil rule"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, proc, browser := launchForGuard(t, tt.options)
@@ -551,14 +580,25 @@ func TestGuardClosesBrowserWhenItCannotBeSet(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tt.website {
+			if tt.before != "" {
 				if _, err := page.Goto(ctx, server.URL+"/lib.js"); err != nil {
 					t.Fatal(err)
 				}
+				evaluate(ctx, t, page, tt.before)
+			}
+			if tt.before == registerAndLeave {
+				if _, err := page.Goto(ctx, "about:blank"); err != nil {
+					t.Fatal(err)
+				}
+				stopServiceWorkers(ctx, t, browser)
 			}
 
 			log := &guardLog{}
-			if err := browser.Guard(tt.ctx, log.rule, log.record); !errors.Is(err, ErrGuardLost) || !strings.Contains(err.Error(), tt.want) {
+			rule := log.rule
+			if tt.noRule {
+				rule = nil
+			}
+			if err := browser.Guard(tt.ctx, rule, log.record); !errors.Is(err, ErrGuardLost) || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("Guard() error = %v, want ErrGuardLost naming %q", err, tt.want)
 			}
 			if _, err := browser.NewPage(ctx); !errors.Is(err, ErrGuardLost) {
@@ -619,31 +659,6 @@ func TestGuardHoldsWhenClosedAfterLoss(t *testing.T) {
 }
 
 // A service worker that an earlier run left in the profile starts with the site.
-func TestGuardStopsInstalledServiceWorker(t *testing.T) {
-	profile := t.TempDir()
-	server := newGuardServer(t)
-	ctx, proc, browser := launchForGuard(t, launcher.Options{UserDataDir: profile})
-	page := openPage(ctx, t, browser, server.URL+"/page?who=page")
-	evaluate(ctx, t, page, `navigator.serviceWorker.register("/service.js").then(() => navigator.serviceWorker.ready).then(() => 1)`)
-	time.Sleep(500 * time.Millisecond)
-	_ = browser.Close()
-	if err := proc.Close(); err != nil {
-		t.Fatal(err)
-	}
-	server.mu.Lock()
-	clear(server.got)
-	server.mu.Unlock()
-
-	ctx, _, browser = launchForGuard(t, launcher.Options{UserDataDir: profile})
-	log := &guardLog{}
-	page = guardedPage(ctx, t, browser, log, server.URL+"/lib.js")
-	evaluate(ctx, t, page, `fetch("/answered-by-service").then(r => r.text())`)
-	_, _ = log.waitFor(t, "service-firstline")
-	_, _ = log.waitFor(t, "service-onfetch")
-	time.Sleep(300 * time.Millisecond)
-	server.expectNothing(t)
-}
-
 func TestGuardStopsWhenRulePanics(t *testing.T) {
 	ctx, _, browser := launchForGuard(t, launcher.Options{})
 	server := newGuardServer(t)

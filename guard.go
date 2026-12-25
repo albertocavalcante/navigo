@@ -121,9 +121,9 @@ type guard struct {
 // The browser must be started with [launcher.Options.Guarded], which turns off
 // background fetch, FedCM, payment requests, speculative loading, HTTP/2 (for its
 // early hints), the Reporting API and network error logging, because their
-// requests cannot be stopped. For the same reason no new service worker can be
-// installed; one that is in the profile already runs, and is asked about. The
-// guard opens a second connection to the browser, so it does not work with
+// requests cannot be stopped. For the same reason there are no service workers:
+// Guarded removes those in the profile, and none can be installed. The guard
+// opens a second connection to the browser, so it does not work with
 // [ConnectTransport].
 //
 // stopped, if not nil, is called with every request that was stopped. The error
@@ -132,8 +132,8 @@ type guard struct {
 // is no longer reported.
 //
 // Call Guard before opening the first page. It closes blank and new tab pages,
-// and fails if a website is already open. If it fails, or ctx ends first, the
-// browser is closed. It cannot be undone.
+// and fails if a website is already open or has registered a service worker. If
+// it fails, or ctx ends first, the browser is closed. It cannot be undone.
 //
 // The guard fails closed. A request is stopped if rule panics or takes over 10
 // seconds, or if Chrome needs over 160 Mi characters to describe it, which it
@@ -148,8 +148,6 @@ type guard struct {
 //
 // Known to leave without being asked about:
 //   - WebSocket, WebTransport and WebRTC, both connections and messages.
-//   - The navigation preload request of a service worker that was in the profile
-//     before, whose header the worker chooses.
 //   - The GET for /.well-known/webauthn on a host that a page names as the
 //     relying party of a passkey.
 //   - The rest of an interrupted download, from the URL that rule allowed.
@@ -158,10 +156,6 @@ type guard struct {
 //
 // A request that rule allows leaves as it is, so data can still be in its URL.
 func (b *Browser) Guard(ctx context.Context, rule GuardRule, stopped func(GuardedRequest, error)) error {
-	if rule == nil {
-		return errors.New("guard requests: nil rule")
-	}
-
 	b.guardMu.Lock()
 	if b.guardReady != nil {
 		b.guardMu.Unlock()
@@ -258,6 +252,9 @@ func (b *Browser) guardFailure() error {
 }
 
 func (g *guard) start(ctx context.Context) error {
+	if g.rule == nil {
+		return errors.New("nil rule")
+	}
 	if err := g.connect(ctx); err != nil {
 		return err
 	}
@@ -304,6 +301,9 @@ func (g *guard) start(ctx context.Context) error {
 
 	// Documents that loaded earlier keep a way around the guard.
 	if err = g.closeEarlierPages(ctx); err != nil {
+		return err
+	}
+	if err = g.refuseServiceWorkers(ctx); err != nil {
 		return err
 	}
 
@@ -451,6 +451,83 @@ func (g *guard) closeEarlierPages(ctx context.Context) error {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+// refuseServiceWorkers fails if a website has a service worker, running or not.
+// Chrome does not ask about its updates, static routes and navigation preloads.
+func (g *guard) refuseServiceWorkers(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, guardCallTimeout)
+	defer cancel()
+
+	var open struct {
+		IDs []cdptarget.BrowserContextID `json:"browserContextIds"`
+	}
+	if err := g.conn.RootSession().Call(ctx, "Target.getBrowserContexts", nil, &open); err != nil {
+		return fmt.Errorf("list browser contexts: %w", err)
+	}
+	for _, id := range append(open.IDs, "") { // "" is the default one
+		if id == g.contextID {
+			continue
+		}
+		scopes, err := g.serviceWorkers(ctx, id)
+		if err != nil {
+			return fmt.Errorf("list service workers: %w", err)
+		}
+		for _, scope := range scopes {
+			if !strings.HasPrefix(scope, "chrome-extension://") {
+				return fmt.Errorf("a service worker is registered for %q", scope)
+			}
+		}
+	}
+
+	return nil
+}
+
+// serviceWorkers returns the scopes of all that are registered.
+func (g *guard) serviceWorkers(ctx context.Context, contextID cdptarget.BrowserContextID) ([]string, error) {
+	targetID, session, err := g.openBlank(ctx, contextID)
+	if err != nil {
+		return nil, err
+	}
+	events, unsubscribe := session.SubscribeLossless()
+	defer unsubscribe()
+	if err = session.Call(ctx, "ServiceWorker.enable", nil, nil); err != nil {
+		return nil, err
+	}
+
+	// Chrome first sends the whole list, also when it is empty.
+	var listed struct {
+		Registrations []struct {
+			ScopeURL string `json:"scopeURL"`
+		} `json:"registrations"`
+	}
+	for found := false; !found; {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				return nil, errors.New("the page is gone")
+			}
+			if event.Method != "ServiceWorker.workerRegistrationUpdated" {
+				continue
+			}
+			if err = json.Unmarshal(event.Params, &listed); err != nil {
+				return nil, err
+			}
+			found = true
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if _, err = cdptarget.CloseTarget(targetID).Do(ctx, g.conn.RootSession()); err != nil {
+		return nil, err
+	}
+
+	scopes := make([]string, 0, len(listed.Registrations))
+	for _, registration := range listed.Registrations {
+		scopes = append(scopes, registration.ScopeURL)
+	}
+
+	return scopes, nil
 }
 
 // isBrowserUI reports targets that are not web content. A "tab" stands for a

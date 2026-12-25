@@ -47,11 +47,3 @@ func TestGuardStopsWhenRuleIsLate(t *testing.T) {
 		t.Errorf("ask() = %t, %v, want a stop for taking too long", allow, reason)
 	}
 }
-
-func TestGuardNeedsRule(t *testing.T) {
-	t.Parallel()
-
-	if err := (&Browser{}).Guard(t.Context(), nil, nil); err == nil {
-		t.Error("Guard() with a nil rule worked")
-	}
-}

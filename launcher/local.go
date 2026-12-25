@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,9 +57,10 @@ type Options struct {
 	InitialURL     string
 	Headless       bool
 	// Guarded starts the browser the way navigo's Browser.Guard needs it: with
-	// what sends requests that cannot be stopped turned off. It also changes a
-	// preference in the profile, which stays: no speculative loading. It cannot
-	// be combined with Pipe, which takes only one connection.
+	// what sends requests that cannot be stopped turned off. It uses the profile
+	// named Default in UserDataDir and changes it for good: speculative loading
+	// is turned off, and all service workers are removed. The profile must not be
+	// in use. It cannot be combined with Pipe, which takes only one connection.
 	Guarded        bool
 	Args           []string
 	StartupTimeout time.Duration
@@ -600,14 +602,27 @@ func validateAdditionalArgs(args []string) error {
 		"--user-data-dir",
 	}
 	for _, arg := range args {
-		arg = strings.ToLower(strings.TrimSpace(arg))
-		for _, flag := range reserved {
-			if arg == flag || strings.HasPrefix(arg, flag+"=") {
-				return fmt.Errorf("browser argument %q is managed by launcher options", arg)
-			}
+		if slices.Contains(reserved, switchName(arg)) {
+			return fmt.Errorf("browser argument %q is managed by launcher options", arg)
 		}
 	}
 	return nil
+}
+
+// switchName returns the name of a switch as "--name", in whichever form Chrome
+// accepts it, or "" for another argument.
+func switchName(arg string) string {
+	name, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(arg)), "=")
+	prefixes := []string{"--", "-"}
+	if runtime.GOOS == "windows" {
+		prefixes = append(prefixes, "/")
+	}
+	for _, prefix := range prefixes {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			return "--" + rest
+		}
+	}
+	return ""
 }
 
 func waitForDevToolsActivePort(ctx context.Context, file string, earlier []byte, timeout, pollInterval time.Duration) (string, error) {

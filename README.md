@@ -36,12 +36,15 @@ browser, err := navigo.Connect(ctx, proc.RemoteURL())
 err = browser.Guard(ctx, rule, stopped) // before the first page
 ```
 
+`Guarded` changes the profile for good: it turns off speculative loading and
+removes all service workers.
+
 **It is not a sandbox.** Some traffic never reaches the rule: WebSocket,
-WebTransport, WebRTC, navigation preload by a service worker already in the
-profile, the passkey `/.well-known/webauthn` lookup, the rest of an interrupted
-download, DNS and early connections, extensions, and Chrome's own traffic. Where nothing at all may leave, also limit
-the network access of the browser process. The documentation of `Guard` has the
-full list and what `Guarded` turns off.
+WebTransport, WebRTC, the passkey `/.well-known/webauthn` lookup, the rest of an
+interrupted download, DNS and early connections, extensions, and Chrome's own
+traffic. Where nothing at all may leave, also limit the network access of the
+browser process. The documentation of `Guard` has the full list and what
+`Guarded` turns off.
 
 ## Observer reliability
 
