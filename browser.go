@@ -78,6 +78,36 @@ func Connect(ctx context.Context, rawURL string, opts ...ConnectOption) (*Browse
 		return nil, fmt.Errorf("connect browser: %w", err)
 	}
 
+	return startBrowser(ctx, conn, version), nil
+}
+
+// ConnectTransport attaches to a browser over an established transport, such
+// as the one of a browser launched with [launcher.Options.Pipe]. The browser
+// must answer Browser.getVersion, and ctx bounds that as well as the life of
+// the connection. The Browser owns the transport: Close closes it, and a
+// failed ConnectTransport does too.
+func ConnectTransport(ctx context.Context, transport cdp.Transport) (*Browser, error) {
+	if transport == nil {
+		return nil, errors.New("connect browser: nil transport")
+	}
+
+	browser := startBrowser(ctx, cdp.NewConn(transport), launcher.Version{})
+	version, err := browser.GetVersion(ctx)
+	if err != nil {
+		_ = browser.Close()
+		return nil, fmt.Errorf("connect browser: %w", err)
+	}
+	browser.version = launcher.Version{
+		Browser:         version.Product,
+		ProtocolVersion: version.ProtocolVersion,
+		UserAgent:       version.UserAgent,
+		V8Version:       version.JSVersion,
+	}
+
+	return browser, nil
+}
+
+func startBrowser(ctx context.Context, conn *cdp.Conn, version launcher.Version) *Browser {
 	runCtx, cancel := context.WithCancel(ctx)
 	browser := &Browser{
 		conn:    conn,
@@ -90,7 +120,7 @@ func Connect(ctx context.Context, rawURL string, opts ...ConnectOption) (*Browse
 		browser.done <- conn.Run(runCtx)
 	}()
 
-	return browser, nil
+	return browser
 }
 
 func (b *Browser) CDP() *cdp.Conn {

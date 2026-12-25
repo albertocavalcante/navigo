@@ -77,6 +77,30 @@ a new process and opens a new connection. It makes no claim of automatic
 reconnection or recovery of undelivered events. Explicit runs fail if
 Chrome cannot start. The default suite and short mode skip these tests.
 
+## Connecting over a pipe
+
+By default `launcher.Local` starts the browser with a debugging port on
+loopback, which any program on the machine can use. `Options.Pipe` uses
+`--remote-debugging-pipe` instead: no port, only the launching process holds the
+connection.
+
+```go
+process, err := launcher.Local{}.Launch(ctx, launcher.Options{Pipe: true})
+if err != nil { /* launcher.ErrPipeUnsupported on Windows */ }
+defer process.Close()
+
+browser, err := navigo.ConnectTransport(ctx, process.Transport())
+if err != nil { /* ... */ }
+defer browser.Close() // closing the pipe also ends the browser
+```
+
+The port stays the default, for named profiles too: `Process.RemoteURL` is
+empty over a pipe, no second process can attach or reconnect, and Windows is not
+supported.
+
+A reply or event above `Options.MaxMessageSize` (64 MiB by default) closes the
+pipe and so ends the browser. Raise it for very large PDFs or screenshots.
+
 ## Downloads
 
 Enable downloads once, trigger one, then wait. The browser writes GUID-named

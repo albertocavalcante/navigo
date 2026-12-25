@@ -661,6 +661,8 @@ func TestValidateAdditionalArgs(t *testing.T) {
 		"--headless=old",
 		"--remote-debugging-address=0.0.0.0",
 		"--remote-debugging-port=9222",
+		"--remote-debugging-pipe",
+		"--remote-debugging-io-pipes=3,4",
 		"--user-data-dir=/tmp/shared",
 	} {
 		t.Run(arg, func(t *testing.T) {
@@ -699,6 +701,9 @@ func TestLocalBrowserHelperProcess(t *testing.T) {
 	}
 	if profileDir == "" {
 		os.Exit(3)
+	}
+	if mode := os.Getenv("NAVIGO_HELPER_PIPE"); mode != "" {
+		serveHelperPipe(mode)
 	}
 	if os.Getenv("NAVIGO_HELPER_SILENT") != "1" {
 		if err := os.WriteFile(filepath.Join(profileDir, "DevToolsActivePort"), []byte("43210\n/devtools/browser/test\n"), 0o600); err != nil {

@@ -963,6 +963,16 @@ browser, err := navigo.Connect("http://localhost:9222",
     navigo.WithTransport(myGorillaTransport))
 ```
 
+### Pipe Transport
+
+`internal/pipe` carries the same messages over the two pipes of
+`--remote-debugging-pipe` (the browser reads descriptor 3 and writes descriptor
+4), each ended by a NUL byte. `launcher.Options.Pipe` selects it. It is opt-in:
+the port remains the default because a pipe has no URL to share or reconnect to.
+One message is capped at 64 MiB, `Options.MaxMessageSize` changes that. Windows
+passes pipes as handles (`--remote-debugging-io-pipes`), which is not
+implemented.
+
 ### Message Size Handling
 
 Chrome's CDP limits: 100 MB receive (client→browser), 256 MB send (browser→client).
