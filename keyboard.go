@@ -30,7 +30,9 @@ func (k *Keyboard) Type(ctx context.Context, text string) error {
 
 // Press sends a keydown and keyup for one named key or single character. It
 // holds no modifiers: "A" and "!" type those characters with event.shiftKey
-// false, and their event.code and event.keyCode follow the US layout.
+// false, and their event.code and event.keyCode follow the US layout. The
+// control characters \r, \n, \t, \b, \x1b and \x7f press Enter, Enter, Tab,
+// Backspace, Escape and Delete.
 func (k *Keyboard) Press(ctx context.Context, key string) error {
 	keySpec, err := keyEventSpec(key)
 	if err != nil {
@@ -70,27 +72,27 @@ type keySpec struct {
 
 func keyEventSpec(key string) (keySpec, error) {
 	switch key {
-	case "Enter":
+	case "Enter", "\r", "\n":
 		return keySpec{
 			key:                   "Enter",
 			code:                  "Enter",
 			text:                  "\r",
 			windowsVirtualKeyCode: 13,
 		}, nil
-	case "Tab":
+	case "Tab", "\t":
 		return keySpec{
 			key:                   "Tab",
 			code:                  "Tab",
 			text:                  "\t",
 			windowsVirtualKeyCode: 9,
 		}, nil
-	case "Backspace":
+	case "Backspace", "\b":
 		return keySpec{
 			key:                   "Backspace",
 			code:                  "Backspace",
 			windowsVirtualKeyCode: 8,
 		}, nil
-	case "Escape":
+	case "Escape", "\x1b":
 		return keySpec{
 			key:                   "Escape",
 			code:                  "Escape",
@@ -120,7 +122,7 @@ func keyEventSpec(key string) (keySpec, error) {
 			code:                  "ArrowDown",
 			windowsVirtualKeyCode: 40,
 		}, nil
-	case "Delete":
+	case "Delete", "\x7f":
 		return keySpec{
 			key:                   "Delete",
 			code:                  "Delete",

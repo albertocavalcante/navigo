@@ -75,3 +75,26 @@ func TestKeyEventSpecUSLayout(t *testing.T) {
 		}
 	}
 }
+
+// Control characters act as the named key that produces them.
+func TestKeyEventSpecControlCharacters(t *testing.T) {
+	t.Parallel()
+
+	for char, name := range controlKeys {
+		got, err := keyEventSpec(char)
+		if err != nil {
+			t.Fatalf("keyEventSpec(%q) error = %v", char, err)
+		}
+		want, err := keyEventSpec(name)
+		if err != nil {
+			t.Fatalf("keyEventSpec(%q) error = %v", name, err)
+		}
+		if got != want || got.windowsVirtualKeyCode == 0 {
+			t.Errorf("keyEventSpec(%q) = %+v, want %+v", char, got, want)
+		}
+	}
+}
+
+var controlKeys = map[string]string{
+	"\r": "Enter", "\n": "Enter", "\t": "Tab", "\b": "Backspace", "\x1b": "Escape", "\x7f": "Delete",
+}
