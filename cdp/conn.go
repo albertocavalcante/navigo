@@ -24,6 +24,8 @@ type Conn struct {
 
 	sessionsMu sync.Mutex
 	sessions   map[string]*Session
+	// detached holds the ids of removed sessions; guarded by sessionsMu.
+	detached map[string]struct{}
 
 	closeOnce sync.Once
 }
@@ -53,6 +55,7 @@ func NewConn(transport Transport) *Conn {
 		writeLock: make(chan struct{}, 1),
 		pending:   make(map[responseKey]chan response),
 		sessions:  make(map[string]*Session),
+		detached:  make(map[string]struct{}),
 	}
 	conn.sessions[""] = &Session{conn: conn, subscribers: make(map[int]*subscriber)}
 	return conn
@@ -62,6 +65,8 @@ func (c *Conn) RootSession() *Session {
 	return c.Session("")
 }
 
+// Session returns the session with the given id, creating it if needed. A
+// detached id stays detached: its calls fail with ErrSessionDetached.
 func (c *Conn) Session(id string) *Session {
 	c.sessionsMu.Lock()
 	defer c.sessionsMu.Unlock()
@@ -71,6 +76,11 @@ func (c *Conn) Session(id string) *Session {
 	}
 
 	session := &Session{conn: c, id: id, subscribers: make(map[int]*subscriber)}
+	if _, gone := c.detached[id]; gone {
+		session.closed = true
+		session.detached.Store(true)
+		return session
+	}
 	c.sessions[id] = session
 
 	return session
@@ -155,6 +165,9 @@ func (c *Conn) removeSession(id string) {
 	c.sessionsMu.Lock()
 	session, ok := c.sessions[id]
 	delete(c.sessions, id)
+	if ok {
+		c.detached[id] = struct{}{}
+	}
 	c.sessionsMu.Unlock()
 
 	if ok {
