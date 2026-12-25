@@ -430,25 +430,26 @@ func waitForDevToolsActivePort(ctx context.Context, file string, timeout, pollIn
 	defer cancel()
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-	var lastParseErr error
+	var lastErr error
 	for {
 		data, err := os.ReadFile(file)
-		if err == nil {
+		switch {
+		case err == nil:
 			remoteURL, parseErr := parseDevToolsActivePort(data)
 			if parseErr == nil {
 				return remoteURL, nil
 			}
-			// Chrome may expose the file before both lines are flushed. Keep
-			// polling until the complete file is readable or startup expires.
-			lastParseErr = parseErr
+			// Chrome may expose the file before both lines are flushed.
+			lastErr = parseErr
+		case !errors.Is(err, os.ErrNotExist):
+			// Windows refuses a read while Chrome is writing the file.
+			lastErr = fmt.Errorf("read DevToolsActivePort: %w", err)
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("read DevToolsActivePort: %w", err)
-		}
+		// Keep polling until the complete file is readable or startup expires.
 		select {
 		case <-waitCtx.Done():
-			if lastParseErr != nil {
-				return "", fmt.Errorf("wait for DevToolsActivePort: %w: %v", waitCtx.Err(), lastParseErr)
+			if lastErr != nil {
+				return "", fmt.Errorf("wait for DevToolsActivePort: %w: %w", waitCtx.Err(), lastErr)
 			}
 			return "", fmt.Errorf("wait for DevToolsActivePort: %w", waitCtx.Err())
 		case <-ticker.C:
