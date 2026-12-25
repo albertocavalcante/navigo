@@ -27,6 +27,8 @@ type Page struct {
 	sessionID cdptarget.SessionID
 	session   *cdp.Session
 	keyboard  Keyboard
+	// nodeIDs is held while node IDs are in use; see lockNodeIDs.
+	nodeIDs chan struct{}
 
 	closeOnce sync.Once
 	closeErr  error
@@ -392,6 +394,12 @@ func (p *Page) GetFrameTree(ctx context.Context) (*cdppage.FrameTree, error) {
 }
 
 func (p *Page) QuerySelector(ctx context.Context, selector string) (*Element, error) {
+	unlock, err := p.lockNodeIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("query selector: %w", err)
+	}
+	defer unlock()
+
 	documentNodeID, err := p.documentNodeID(ctx)
 	if err != nil {
 		return nil, err
@@ -410,6 +418,12 @@ func (p *Page) QuerySelector(ctx context.Context, selector string) (*Element, er
 }
 
 func (p *Page) QuerySelectorAll(ctx context.Context, selector string) ([]*Element, error) {
+	unlock, err := p.lockNodeIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("query selector all: %w", err)
+	}
+	defer unlock()
+
 	documentNodeID, err := p.documentNodeID(ctx)
 	if err != nil {
 		return nil, err
@@ -948,6 +962,25 @@ func (p *Page) mainWorldExecutionContextID() (cdpruntime.ExecutionContextID, err
 	}
 
 	return 0, errNoMainWorldContext
+}
+
+// lockNodeIDs serializes the work that depends on Chrome's node IDs. Every
+// DOM.getDocument discards the IDs handed out before it, so a node ID is only
+// good while no other query on the page can run. The returned function unlocks.
+func (p *Page) lockNodeIDs(ctx context.Context) (func(), error) {
+	p.mu.Lock()
+	if p.nodeIDs == nil {
+		p.nodeIDs = make(chan struct{}, 1)
+	}
+	lock := p.nodeIDs
+	p.mu.Unlock()
+
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (p *Page) documentNodeID(ctx context.Context) (cdpdom.NodeID, error) {

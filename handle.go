@@ -57,6 +57,17 @@ func (h *Handle) AsElement(ctx context.Context) (*Element, error) {
 		return nil, err
 	}
 
+	unlock, err := h.page.lockNodeIDs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve handle to element: %w", err)
+	}
+	defer unlock()
+
+	// DOM.requestNode needs a document that the client has asked for.
+	if _, err = h.page.documentNodeID(ctx); err != nil {
+		return nil, fmt.Errorf("resolve handle to element: %w", err)
+	}
+
 	nodeResult, err := cdpdom.RequestNode(cdpdom.RemoteObjectID(objectID)).Do(ctx, h.page.session)
 	if err != nil {
 		return nil, fmt.Errorf("resolve handle to element: %w", err)

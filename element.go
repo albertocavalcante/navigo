@@ -2,6 +2,7 @@ package navigo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
@@ -18,6 +19,9 @@ func (e *Element) Handle() *Handle {
 	return e.handle
 }
 
+// NodeID returns the DOM node ID the element had when it was found. Chrome
+// discards node IDs on the next query of the page, and elements found through
+// a [Snapshot] may have none, so use [Element.BackendNodeID] to identify it.
 func (e *Element) NodeID() int {
 	return int(e.nodeID)
 }
@@ -30,8 +34,37 @@ func (e *Element) Release(ctx context.Context) error {
 	return e.handle.Release(ctx)
 }
 
+// withNodeID runs use with a current node ID for the element, for the CDP
+// methods that accept no other reference.
+func (e *Element) withNodeID(ctx context.Context, use func(cdpdom.NodeID) error) error {
+	unlock, err := e.page.lockNodeIDs(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// Chrome only hands out node IDs for a document the client has asked for.
+	if _, err = e.page.documentNodeID(ctx); err != nil {
+		return err
+	}
+
+	result, err := cdpdom.PushNodesByBackendIDsToFrontend([]cdpdom.BackendNodeID{e.backendNodeID}).Do(ctx, e.page.session)
+	if err != nil {
+		return err
+	}
+	if len(result.NodeIDs) != 1 || result.NodeIDs[0] == 0 {
+		return errors.New("element is no longer in the page's document")
+	}
+
+	return use(result.NodeIDs[0])
+}
+
 func (e *Element) Attributes(ctx context.Context) (map[string]string, error) {
-	result, err := cdpdom.GetAttributes(e.nodeID).Do(ctx, e.page.session)
+	var result *cdpdom.GetAttributesResult
+	err := e.withNodeID(ctx, func(nodeID cdpdom.NodeID) (err error) {
+		result, err = cdpdom.GetAttributes(nodeID).Do(ctx, e.page.session)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("get element attributes: %w", err)
 	}
@@ -55,7 +88,7 @@ func (e *Element) Attribute(ctx context.Context, name string) (string, bool, err
 }
 
 func (e *Element) Describe(ctx context.Context) (*cdpdom.Node, error) {
-	result, err := cdpdom.DescribeNode().WithNodeID(e.nodeID).Do(ctx, e.page.session)
+	result, err := cdpdom.DescribeNode().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session)
 	if err != nil {
 		return nil, fmt.Errorf("describe element: %w", err)
 	}
@@ -64,7 +97,7 @@ func (e *Element) Describe(ctx context.Context) (*cdpdom.Node, error) {
 }
 
 func (e *Element) OuterHTML(ctx context.Context) (string, error) {
-	result, err := cdpdom.GetOuterHTML().WithNodeID(e.nodeID).Do(ctx, e.page.session)
+	result, err := cdpdom.GetOuterHTML().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session)
 	if err != nil {
 		return "", fmt.Errorf("get element outer HTML: %w", err)
 	}
@@ -177,7 +210,10 @@ func (e *Element) IsEditable(ctx context.Context) (bool, error) {
 }
 
 func (e *Element) SetAttribute(ctx context.Context, name string, value string) error {
-	if err := cdpdom.SetAttributeValue(e.nodeID, name, value).Do(ctx, e.page.session); err != nil {
+	err := e.withNodeID(ctx, func(nodeID cdpdom.NodeID) error {
+		return cdpdom.SetAttributeValue(nodeID, name, value).Do(ctx, e.page.session)
+	})
+	if err != nil {
 		return fmt.Errorf("set element attribute: %w", err)
 	}
 
@@ -185,7 +221,7 @@ func (e *Element) SetAttribute(ctx context.Context, name string, value string) e
 }
 
 func (e *Element) Focus(ctx context.Context) error {
-	if err := cdpdom.Focus().WithNodeID(e.nodeID).Do(ctx, e.page.session); err != nil {
+	if err := cdpdom.Focus().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session); err != nil {
 		return fmt.Errorf("focus element: %w", err)
 	}
 
@@ -193,7 +229,7 @@ func (e *Element) Focus(ctx context.Context) error {
 }
 
 func (e *Element) ScrollIntoView(ctx context.Context) error {
-	if err := cdpdom.ScrollIntoViewIfNeeded().WithNodeID(e.nodeID).Do(ctx, e.page.session); err != nil {
+	if err := cdpdom.ScrollIntoViewIfNeeded().WithBackendNodeID(e.backendNodeID).Do(ctx, e.page.session); err != nil {
 		return fmt.Errorf("scroll element into view: %w", err)
 	}
 
@@ -205,7 +241,7 @@ func (e *Element) Click(ctx context.Context) error {
 		return err
 	}
 
-	x, y, err := clickPointForNode(ctx, e.page.session, e.nodeID)
+	x, y, err := clickPointForNode(ctx, e.page.session, e.backendNodeID)
 	if err != nil {
 		return fmt.Errorf("click element: %w", err)
 	}
@@ -295,33 +331,44 @@ func (e *Element) selectEditableText(ctx context.Context) (bool, error) {
 }
 
 func (e *Element) QuerySelector(ctx context.Context, selector string) (*Element, error) {
-	result, err := cdpdom.QuerySelector(e.nodeID, selector).Do(ctx, e.page.session)
+	var element *Element
+	err := e.withNodeID(ctx, func(nodeID cdpdom.NodeID) error {
+		result, err := cdpdom.QuerySelector(nodeID, selector).Do(ctx, e.page.session)
+		if err != nil || result.NodeID == 0 {
+			return err
+		}
+
+		element, err = e.page.resolveNodeIDToElement(ctx, result.NodeID)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("query element selector: %w", err)
 	}
 
-	if result.NodeID == 0 {
-		return nil, nil
-	}
-
-	return e.page.resolveNodeIDToElement(ctx, result.NodeID)
+	return element, nil
 }
 
 func (e *Element) QuerySelectorAll(ctx context.Context, selector string) ([]*Element, error) {
-	result, err := cdpdom.QuerySelectorAll(e.nodeID, selector).Do(ctx, e.page.session)
-	if err != nil {
-		return nil, fmt.Errorf("query element selector all: %w", err)
-	}
-
-	elements := make([]*Element, 0, len(result.NodeIDs))
-	for _, nodeID := range result.NodeIDs {
-		element, resolveErr := e.page.resolveNodeIDToElement(ctx, nodeID)
-		if resolveErr != nil {
-			return nil, resolveErr
+	var elements []*Element
+	err := e.withNodeID(ctx, func(nodeID cdpdom.NodeID) error {
+		result, err := cdpdom.QuerySelectorAll(nodeID, selector).Do(ctx, e.page.session)
+		if err != nil {
+			return err
 		}
-		if element != nil {
+
+		elements = make([]*Element, 0, len(result.NodeIDs))
+		for _, childID := range result.NodeIDs {
+			element, err := e.page.resolveNodeIDToElement(ctx, childID)
+			if err != nil {
+				return err
+			}
 			elements = append(elements, element)
 		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("query element selector all: %w", err)
 	}
 
 	return elements, nil
