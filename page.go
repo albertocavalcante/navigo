@@ -176,6 +176,8 @@ func (p *Page) SessionID() string {
 	return string(p.sessionID)
 }
 
+// Close closes the page's target. It does so even if ctx is done or the routes
+// cannot be removed, allowing each CDP call its own short deadline.
 func (p *Page) Close(ctx context.Context) error {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
@@ -193,36 +195,46 @@ func (p *Page) Close(ctx context.Context) error {
 
 		p.failWaiters(errors.New("page closed"))
 		p.closeAXWatchers()
-		if err := p.closeRoutes(ctx); err != nil && p.closeErr == nil {
-			p.closeErr = err
-			return
-		}
-
-		if p.browser == nil || p.browser.conn == nil {
-			return
-		}
-
-		root := p.browser.conn.RootSession()
-		if p.sessionID != "" {
-			if err := cdptarget.DetachFromTarget().WithSessionID(p.sessionID).Do(ctx, root); err != nil {
-				p.closeErr = fmt.Errorf("close page: detach target session: %w", err)
-				return
-			}
-		}
-
-		if p.targetID != "" {
-			result, err := cdptarget.CloseTarget(p.targetID).Do(ctx, root)
-			if err != nil {
-				p.closeErr = fmt.Errorf("close page: close target: %w", err)
-				return
-			}
-			if result != nil && !result.Success {
-				p.closeErr = errors.New("close page: target close unsuccessful")
-			}
-		}
+		p.closeErr = p.releaseTarget(ctx)
 	})
 
 	return p.closeErr
+}
+
+// releaseTarget removes the routes, detaches and closes the target. There is
+// no second attempt, so a failed step does not stop the later ones.
+func (p *Page) releaseTarget(ctx context.Context) error {
+	routeErr := p.closeRoutes(ctx)
+
+	if p.browser == nil || p.browser.conn == nil {
+		return routeErr
+	}
+
+	root := p.browser.conn.RootSession()
+	var detachErr, closeErr error
+	if p.sessionID != "" {
+		detachCtx, cancel := teardownContext(ctx)
+		defer cancel()
+
+		if err := cdptarget.DetachFromTarget().WithSessionID(p.sessionID).Do(detachCtx, root); err != nil {
+			detachErr = fmt.Errorf("close page: detach target session: %w", err)
+		}
+	}
+
+	if p.targetID != "" {
+		closeCtx, cancel := teardownContext(ctx)
+		defer cancel()
+
+		result, err := cdptarget.CloseTarget(p.targetID).Do(closeCtx, root)
+		switch {
+		case err != nil:
+			closeErr = fmt.Errorf("close page: close target: %w", err)
+		case result != nil && !result.Success:
+			closeErr = errors.New("close page: target close unsuccessful")
+		}
+	}
+
+	return errors.Join(routeErr, detachErr, closeErr)
 }
 
 func (p *Page) isClosed() bool {
