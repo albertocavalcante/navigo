@@ -224,6 +224,29 @@ func (q *eventQueue) forward(out chan<- Event) {
 // session has ended and the queue is drained. A caller that stops receiving
 // must call cancel.
 func (s *Session) SubscribeLossless() (<-chan Event, func()) {
+	out, queue, remove := s.subscribeQueued()
+
+	return out, sync.OnceFunc(func() {
+		remove()
+		close(queue.stop)
+	})
+}
+
+// SubscribeDrained is [Session.SubscribeLossless] with a cancel that keeps the
+// queue: no more events are added, and the channel closes once those queued
+// have been received. The caller must receive until then.
+func (s *Session) SubscribeDrained() (<-chan Event, func()) {
+	out, queue, remove := s.subscribeQueued()
+
+	return out, sync.OnceFunc(func() {
+		remove()
+		queue.end()
+	})
+}
+
+// subscribeQueued adds a subscriber with its own queue. remove stops events
+// from being added to it.
+func (s *Session) subscribeQueued() (<-chan Event, *eventQueue, func()) {
 	out := make(chan Event)
 	queue := &eventQueue{wake: make(chan struct{}, 1), stop: make(chan struct{})}
 
@@ -232,7 +255,7 @@ func (s *Session) SubscribeLossless() (<-chan Event, func()) {
 
 	if s.closed {
 		close(out)
-		return out, func() {}
+		return out, queue, func() {}
 	}
 
 	id := s.nextID
@@ -243,12 +266,11 @@ func (s *Session) SubscribeLossless() (<-chan Event, func()) {
 	s.subscribers[id] = &subscriber{queue: queue}
 	go queue.forward(out)
 
-	return out, sync.OnceFunc(func() {
+	return out, queue, func() {
 		s.mu.Lock()
 		delete(s.subscribers, id)
 		s.mu.Unlock()
-		close(queue.stop)
-	})
+	}
 }
 
 func (s *Session) publish(event Event) {

@@ -40,6 +40,7 @@ These counters only cover the lifetime of this subscription.
 
 `ObserveLog`, `ObserveConsole` and `ObserveExceptions` have `Dropped()`, the
 number of events lost so far because a slow reader left the output queue full.
+`Close()` stops new events; drain `Events()` to get those already received.
 
 ### Verify a local Chrome run
 

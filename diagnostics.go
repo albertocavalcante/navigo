@@ -61,7 +61,7 @@ func (p *Page) ObserveLog(ctx context.Context, opts ...LogObserverOption) (*LogO
 	}
 
 	// Lossless, so that every loss happens below, where it is counted.
-	rawEvents, cancel := p.session.SubscribeLossless()
+	rawEvents, cancel := p.session.SubscribeDrained()
 	decoded := make(chan LogEvent, config.buffer)
 	observer := &LogObserver{page: p, events: decoded, cancel: cancel}
 
@@ -72,6 +72,9 @@ func (p *Page) ObserveLog(ctx context.Context, opts ...LogObserverOption) (*LogO
 		for event := range rawEvents {
 			logEvent, ok, err := decodeLogEvent(event)
 			if err != nil {
+				cancel()
+				for range rawEvents { // a drained subscription must be read out
+				}
 				return
 			}
 			if !ok {
@@ -98,6 +101,8 @@ func (o *LogObserver) Dropped() uint64 {
 	return o.dropped.Load()
 }
 
+// Close stops new events. Those already received still reach Events, which
+// then closes; Dropped is final from then on.
 func (o *LogObserver) Close() {
 	o.once.Do(func() {
 		if o.cancel != nil {

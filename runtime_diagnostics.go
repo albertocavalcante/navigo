@@ -84,7 +84,7 @@ func (p *Page) ObserveConsole(ctx context.Context, opts ...ConsoleObserverOption
 	}
 
 	// Lossless, so that every loss happens below, where it is counted.
-	rawEvents, cancel := p.session.SubscribeLossless()
+	rawEvents, cancel := p.session.SubscribeDrained()
 	decoded := make(chan ConsoleEvent, config.buffer)
 	observer := &ConsoleObserver{events: decoded, cancel: cancel}
 
@@ -95,6 +95,9 @@ func (p *Page) ObserveConsole(ctx context.Context, opts ...ConsoleObserverOption
 		for event := range rawEvents {
 			consoleEvent, ok, err := decodeConsoleEvent(event)
 			if err != nil {
+				cancel()
+				for range rawEvents { // a drained subscription must be read out
+				}
 				return
 			}
 			if !ok {
@@ -121,6 +124,8 @@ func (o *ConsoleObserver) Dropped() uint64 {
 	return o.dropped.Load()
 }
 
+// Close stops new events. Those already received still reach Events, which
+// then closes; Dropped is final from then on.
 func (o *ConsoleObserver) Close() {
 	if o.cancel != nil {
 		o.cancel()
@@ -140,7 +145,7 @@ func (p *Page) ObserveExceptions(ctx context.Context, opts ...ExceptionObserverO
 	}
 
 	// Lossless, so that every loss happens below, where it is counted.
-	rawEvents, cancel := p.session.SubscribeLossless()
+	rawEvents, cancel := p.session.SubscribeDrained()
 	decoded := make(chan ExceptionEvent, config.buffer)
 	observer := &ExceptionObserver{events: decoded, cancel: cancel}
 
@@ -151,6 +156,9 @@ func (p *Page) ObserveExceptions(ctx context.Context, opts ...ExceptionObserverO
 		for event := range rawEvents {
 			exceptionEvent, ok, err := decodeExceptionEvent(event)
 			if err != nil {
+				cancel()
+				for range rawEvents { // a drained subscription must be read out
+				}
 				return
 			}
 			if !ok {
@@ -177,6 +185,8 @@ func (o *ExceptionObserver) Dropped() uint64 {
 	return o.dropped.Load()
 }
 
+// Close stops new events. Those already received still reach Events, which
+// then closes; Dropped is final from then on.
 func (o *ExceptionObserver) Close() {
 	if o.cancel != nil {
 		o.cancel()
