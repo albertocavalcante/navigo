@@ -19,7 +19,10 @@ type Conn struct {
 	reader *bufio.Reader
 	limits limits
 
-	writeMu sync.Mutex
+	// writeLock holds one token while a frame is being written. It is a channel
+	// so that waiting for it can end with a context. The write deadline belongs
+	// to its holder.
+	writeLock chan struct{}
 
 	failMu sync.Mutex
 	failed error
@@ -41,33 +44,64 @@ func Dial(ctx context.Context, rawURL string, opts ...Option) (*Conn, error) {
 		return nil, err
 	}
 
-	return &Conn{conn: conn, reader: reader, limits: lim}, nil
+	return newConn(conn, reader, lim), nil
 }
 
-func (c *Conn) Send(ctx context.Context, data []byte) error {
-	restoreDeadline, err := prepareWrite(ctx, c.conn)
-	if err != nil {
-		return err
-	}
-	defer restoreDeadline()
+func newConn(conn net.Conn, reader *bufio.Reader, lim limits) *Conn {
+	return &Conn{conn: conn, reader: reader, limits: lim, writeLock: make(chan struct{}, 1)}
+}
 
-	if err := c.writeFrame(opcodeText, data); err != nil {
+// Send writes data as one text message. If ctx ends before the frame is
+// started, the connection stays usable. A failed write closes the connection,
+// because part of the frame may already be on the wire, and every later Send
+// and Read returns that failure.
+func (c *Conn) Send(ctx context.Context, data []byte) error {
+	if err := c.writeFrame(ctx, opcodeText, data); err != nil {
 		return fmt.Errorf("send websocket frame: %w", err)
 	}
 
 	return nil
 }
 
-func (c *Conn) writeFrame(opcode byte, payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+func (c *Conn) writeFrame(ctx context.Context, opcode byte, payload []byte) error {
+	select {
+	case c.writeLock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-c.writeLock }()
+
+	if err := c.failure(); err != nil {
+		return err
+	}
 
 	// Nothing may follow a close frame (RFC 6455 5.5.1).
 	if c.closeSent.Load() {
 		return ErrClosed
 	}
 
-	return writeClientFrame(c.conn, opcode, payload)
+	// Checked before the socket is touched: once a write starts, any error is
+	// fatal. A deadline can pass shortly before ctx.Err reports it.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+
+	restoreDeadline, err := prepareWrite(ctx, c.conn)
+	if err != nil {
+		return err
+	}
+	defer restoreDeadline()
+
+	// The number of bytes written cannot be trusted to tell whether the stream
+	// is intact (TLS does not report a partial record), so any error is fatal.
+	if err := writeClientFrame(c.conn, opcode, payload); err != nil {
+		return c.fail(err)
+	}
+
+	return nil
 }
 
 // Read returns the next complete text message. A limit or protocol violation
@@ -83,15 +117,25 @@ func (c *Conn) Read(ctx context.Context) ([]byte, error) {
 	}
 	defer restoreDeadline()
 
-	payload, err := readMessage(c.reader, c.writeControl, c.limits)
+	writeControl := func(opcode byte, payload []byte) error {
+		return c.writeControl(ctx, opcode, payload)
+	}
+
+	payload, err := readMessage(c.reader, writeControl, c.limits)
 	if err != nil {
+		// A failed write closes the connection under a blocked read; report
+		// the cause rather than the resulting read error.
+		if failed := c.failure(); failed != nil {
+			return nil, failed
+		}
+
 		if errors.Is(err, io.EOF) {
 			return nil, io.EOF
 		}
 
 		err = fmt.Errorf("read websocket frame: %w", err)
 		if isPeerViolation(err) {
-			c.fail(err)
+			return nil, c.fail(err)
 		}
 
 		return nil, err
@@ -112,12 +156,19 @@ func (c *Conn) failure() error {
 	return c.failed
 }
 
-func (c *Conn) fail(err error) {
+// fail records the first fatal error, closes the connection and returns the
+// recorded error.
+func (c *Conn) fail(err error) error {
 	c.failMu.Lock()
-	c.failed = err
+	if c.failed == nil {
+		c.failed = err
+	}
+	err = c.failed
 	c.failMu.Unlock()
 
 	_ = c.conn.Close()
+
+	return err
 }
 
 // readMessage assembles the next text message from r, answering pings through
@@ -201,13 +252,14 @@ func readMessage(r *bufio.Reader, writeFrame func(opcode byte, payload []byte) e
 	}
 }
 
-// writeControl writes a control frame. Close frames go through sendClose.
-func (c *Conn) writeControl(opcode byte, payload []byte) error {
+// writeControl writes a control frame on behalf of a Read bounded by ctx. Close
+// frames go through sendClose.
+func (c *Conn) writeControl(ctx context.Context, opcode byte, payload []byte) error {
 	if opcode == opcodeClose {
 		return c.sendClose(payload)
 	}
 
-	return c.writeFrame(opcode, payload)
+	return c.writeFrame(ctx, opcode, payload)
 }
 
 // sendClose writes at most one close frame per connection. It never waits
@@ -221,14 +273,20 @@ func (c *Conn) sendClose(payload []byte) error {
 	payload = closePayload(payload)
 
 	deadline := time.Now().Add(closeWriteBudget)
-	for !c.writeMu.TryLock() {
-		if time.Now().After(deadline) {
-			return errors.New("send websocket close frame: writer busy")
-		}
+	timer := time.NewTimer(closeWriteBudget)
+	defer timer.Stop()
 
-		time.Sleep(time.Millisecond)
+	select {
+	case c.writeLock <- struct{}{}:
+	case <-timer.C:
+		return errors.New("send websocket close frame: writer busy")
 	}
-	defer c.writeMu.Unlock()
+	defer func() { <-c.writeLock }()
+
+	// A close frame must not follow a cut-off frame.
+	if err := c.failure(); err != nil {
+		return err
+	}
 
 	// Nothing is written after the close frame, so the short deadline is
 	// cleared rather than left to expire on a later write.
@@ -268,7 +326,12 @@ func sendableCloseCode(code uint16) bool {
 func (c *Conn) Close() error {
 	_ = c.sendClose(nil)
 
-	return c.conn.Close()
+	err := c.conn.Close()
+	if c.failure() != nil {
+		return nil // the failure already closed the connection
+	}
+
+	return err
 }
 
 func prepareRead(ctx context.Context, conn net.Conn) (func(), error) {
@@ -295,7 +358,10 @@ func prepareDeadline(ctx context.Context, setDeadline func(time.Time) error) (fu
 	}
 
 	stop := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
+
 		select {
 		case <-done:
 			_ = setDeadline(time.Now())
@@ -305,6 +371,7 @@ func prepareDeadline(ctx context.Context, setDeadline func(time.Time) error) (fu
 
 	return func() {
 		close(stop)
+		<-stopped // or a late cancel would set a deadline after the reset
 		_ = setDeadline(time.Time{})
 	}, nil
 }

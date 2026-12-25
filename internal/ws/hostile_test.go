@@ -291,7 +291,7 @@ func TestConnFailsClosedAndDoesNotLeakGoroutines(t *testing.T) {
 	before := runtime.NumGoroutine()
 
 	client, server := net.Pipe()
-	conn := &Conn{conn: client, reader: bufio.NewReader(client), limits: defaultLimits()}
+	conn := newConn(client, bufio.NewReader(client), defaultLimits())
 
 	go func() {
 		_, _ = server.Write(rawFrame(finalBit|rsv1Bit|opcodeText, 0, []byte("a")))
@@ -482,7 +482,7 @@ func TestConnEchoesCloseOnceAndCloseDoesNotBlock(t *testing.T) {
 	t.Parallel()
 
 	client, server := net.Pipe()
-	conn := &Conn{conn: client, reader: bufio.NewReader(client), limits: defaultLimits()}
+	conn := newConn(client, bufio.NewReader(client), defaultLimits())
 
 	go func() {
 		_, _ = server.Write(serverFrame(true, opcodeClose, []byte{0x03, 0xe8}))
@@ -537,9 +537,9 @@ func TestCloseDoesNotBlockOnStuckWriter(t *testing.T) {
 	client, server := net.Pipe()
 	defer func() { _ = server.Close() }()
 
-	conn := &Conn{conn: client, reader: bufio.NewReader(client), limits: defaultLimits()}
+	conn := newConn(client, bufio.NewReader(client), defaultLimits())
 
-	conn.writeMu.Lock() // a writer stuck mid-frame
+	conn.writeLock <- struct{}{} // a writer stuck mid-frame
 
 	closed := make(chan struct{})
 	go func() {
@@ -620,7 +620,7 @@ func TestSendAfterCloseFrameIsRefusedAndDeadlineCleared(t *testing.T) {
 	defer func() { _ = server.Close() }()
 
 	recorder := &deadlineConn{Conn: client}
-	conn := &Conn{conn: recorder, reader: bufio.NewReader(client), limits: defaultLimits()}
+	conn := newConn(recorder, bufio.NewReader(client), defaultLimits())
 
 	go func() { _, _ = io.Copy(io.Discard, server) }()
 
@@ -636,7 +636,7 @@ func TestSendAfterCloseFrameIsRefusedAndDeadlineCleared(t *testing.T) {
 		t.Fatalf("Send() after close error = %v, want ErrClosed", err)
 	}
 
-	if err := conn.writeControl(opcodePong, nil); !errors.Is(err, ErrClosed) {
+	if err := conn.writeControl(t.Context(), opcodePong, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("pong after close error = %v, want ErrClosed", err)
 	}
 }
