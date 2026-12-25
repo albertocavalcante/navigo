@@ -1,6 +1,17 @@
 package navigo
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/albertocavalcante/navigo/cdp"
+	cdpinput "github.com/albertocavalcante/navigo/cdp/proto/input"
+)
 
 func TestKeyEventSpec(t *testing.T) {
 	t.Parallel()
@@ -97,4 +108,50 @@ func TestKeyEventSpecControlCharacters(t *testing.T) {
 
 var controlKeys = map[string]string{
 	"\r": "Enter", "\n": "Enter", "\t": "Tab", "\b": "Backspace", "\x1b": "Escape", "\x7f": "Delete",
+}
+
+// A Windows virtual key code is not a native one elsewhere. Sent as such,
+// Escape opened chrome://settings/help in headless Chrome on macOS.
+func TestPressSendsNoNativeKeyCode(t *testing.T) {
+	t.Parallel()
+
+	transport := newFakeTransport()
+	conn := cdp.NewConn(transport)
+	page := &Page{session: conn.RootSession()}
+	done := make(chan error, 1)
+	go func() { done <- conn.Run(context.Background()) }()
+	defer func() {
+		_ = conn.Close()
+		if err := <-done; err != nil && !errors.Is(err, io.EOF) {
+			t.Errorf("conn.Run() error = %v", err)
+		}
+	}()
+
+	pressErr := make(chan error, 1)
+	go func() { pressErr <- page.Keyboard().Press(context.Background(), "Escape") }()
+
+	for id := 1; id <= 2; id++ {
+		select {
+		case sent := <-transport.sends:
+			var msg struct {
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(sent, &msg); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if msg.Method != cdpinput.CommandDispatchKeyEvent {
+				t.Fatalf("method = %q", msg.Method)
+			}
+			if code, ok := msg.Params["nativeVirtualKeyCode"]; ok {
+				t.Errorf("%v nativeVirtualKeyCode = %v, want omitted", msg.Params["type"], code)
+			}
+			transport.reads <- []byte(`{"id":` + strconv.Itoa(id) + `,"result":{}}`)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for a key event")
+		}
+	}
+	if err := <-pressErr; err != nil {
+		t.Fatalf("Press() error = %v", err)
+	}
 }
