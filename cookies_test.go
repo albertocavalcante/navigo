@@ -167,6 +167,34 @@ func TestPageCookies(t *testing.T) {
 	awaitRunEnd(t, done)
 }
 
+// Chrome reports expires -1 for a session cookie. It must map to a nil
+// Expires and go back to the browser without an expiry.
+func TestSessionCookieRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	storage := mapStorageCookies([]cdpstorage.Cookie{{Name: "sid", DOMain: "example.com", Expires: -1, Session: true}})
+	network := mapNetworkCookies([]cdpnetwork.Cookie{{Name: "sid", DOMain: "example.com", Expires: -1, Session: true}})
+	for source, got := range map[string]Cookie{"storage": storage[0], "network": network[0]} {
+		if got.Expires != nil {
+			t.Errorf("%s cookie.Expires = %v, want nil", source, got.Expires)
+		}
+
+		raw, err := json.Marshal(toStorageCookieParam(CookieInput{
+			Name: got.Name, Value: got.Value, Domain: got.Domain, Expires: got.Expires,
+		}))
+		if err != nil {
+			t.Fatalf("json.Marshal() error = %v", err)
+		}
+		var param map[string]any
+		if err := json.Unmarshal(raw, &param); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		if expires, ok := param["expires"]; ok {
+			t.Errorf("%s param expires = %v, want omitted", source, expires)
+		}
+	}
+}
+
 func expectStorageSetCookies(t *testing.T, transport *fakeTransport, id int) {
 	t.Helper()
 

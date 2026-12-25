@@ -148,8 +148,10 @@ func toStorageCookieParam(cookie CookieInput) cdpstorage.CookieParam {
 	return param
 }
 
+// timeFromEpoch returns nil when there is no expiry: Chrome reports -1 for a
+// session cookie.
 func timeFromEpoch(value float64) *time.Time {
-	if value == 0 {
+	if value <= 0 {
 		return nil
 	}
 
