@@ -48,6 +48,7 @@ type Page struct {
 	logObserverCount      int
 	routes                map[int]*routeEntry
 	nextRouteID           int
+	routeLock             chan struct{}
 	routeCancel           func()
 	routeDone             chan struct{}
 	eventCancel           func()
@@ -190,7 +191,7 @@ func (p *Page) Close(ctx context.Context) error {
 
 		p.failWaiters(errors.New("page closed"))
 		p.closeAXWatchers()
-		if err := p.stopRoutes(ctx); err != nil && p.closeErr == nil {
+		if err := p.closeRoutes(ctx); err != nil && p.closeErr == nil {
 			p.closeErr = err
 			return
 		}

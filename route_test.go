@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -129,6 +130,180 @@ func TestPageRouteFulfillAndResponseBody(t *testing.T) {
 	}
 	if err := <-done; err != nil && err.Error() != "EOF" {
 		t.Fatalf("conn.Run() error = %v", err)
+	}
+}
+
+func TestPageRouteFailureKeepsOtherRoutes(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newRouteTestPage(t)
+
+	first := startRoute(page, "*a.test/*")
+	expectFetchEnable(t, transport, 1, "*a.test/*", cdpfetch.RequestStageRequest)
+	cancelFirst := awaitRoute(t, first)
+
+	second := startRoute(page, "*b.test/*")
+	expectFetchEnableError(t, transport, 2)
+	// The earlier patterns are restored, not disabled.
+	expectFetchEnable(t, transport, 3, "*a.test/*", cdpfetch.RequestStageRequest)
+	if result := <-second; result.err == nil {
+		t.Fatal("page.Route() error = nil, want enable error")
+	}
+	if got := page.routeCount(); got != 1 {
+		t.Fatalf("routeCount() = %d, want 1", got)
+	}
+
+	cancelDone := runAsync(cancelFirst)
+	expectFetchDisable(t, transport, 4)
+	<-cancelDone
+}
+
+func TestPageRouteFailedFirstRouteLeavesCleanState(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newRouteTestPage(t)
+
+	first := startRoute(page, "*a.test/*")
+	expectFetchEnableError(t, transport, 1)
+	expectFetchDisable(t, transport, 2)
+	if result := <-first; result.err == nil {
+		t.Fatal("page.Route() error = nil, want enable error")
+	}
+	page.mu.Lock()
+	routes, done, cancel := len(page.routes), page.routeDone, page.routeCancel
+	page.mu.Unlock()
+	if routes != 0 || done != nil || cancel != nil {
+		t.Fatalf("routes = %d, loop running = %t, want a clean state", routes, done != nil || cancel != nil)
+	}
+
+	second := startRoute(page, "*b.test/*")
+	expectFetchEnable(t, transport, 3, "*b.test/*", cdpfetch.RequestStageRequest)
+	awaitRoute(t, second)
+}
+
+// A route change must not send its patterns while another is in flight:
+// Chrome would keep whichever arrived last, and a failure or a last cancel
+// could act on a route set that is already out of date.
+func TestPageRouteChangesAreSerialized(t *testing.T) {
+	t.Parallel()
+
+	page, transport := newRouteTestPage(t)
+
+	first := startRoute(page, "*a.test/*")
+	expectFetchEnable(t, transport, 1, "*a.test/*", cdpfetch.RequestStageRequest)
+	cancelFirst := awaitRoute(t, first)
+
+	second := startRoute(page, "*b.test/*")
+	var enable []byte
+	select {
+	case enable = <-transport.sends:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the second enable")
+	}
+
+	cancelDone := runAsync(cancelFirst)
+	select {
+	case sent := <-transport.sends:
+		t.Fatalf("sent %s while another route change was in flight", sent)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := page.Route(ctx, "*c.test/*", func(context.Context, *InterceptedRequest) {}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("page.Route() while busy error = %v, want deadline exceeded", err)
+	}
+
+	var msg struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal(enable, &msg); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	transport.reads <- []byte(`{"id":` + jsonNumber(msg.ID) + `,"result":{}}`)
+	awaitRoute(t, second)
+
+	expectFetchEnable(t, transport, 3, "*b.test/*", cdpfetch.RequestStageRequest)
+	<-cancelDone
+}
+
+type routeResult struct {
+	cancel func()
+	err    error
+}
+
+func newRouteTestPage(t *testing.T) (*Page, *fakeTransport) {
+	t.Helper()
+
+	transport := newFakeTransport()
+	conn := cdp.NewConn(transport)
+	done := make(chan error, 1)
+	go func() {
+		done <- conn.Run(context.Background())
+	}()
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("conn.Close() error = %v", err)
+		}
+		if err := <-done; err != nil && err.Error() != "EOF" {
+			t.Errorf("conn.Run() error = %v", err)
+		}
+	})
+
+	return &Page{session: conn.RootSession()}, transport
+}
+
+func startRoute(page *Page, pattern string) <-chan routeResult {
+	result := make(chan routeResult, 1)
+	go func() {
+		cancel, err := page.Route(context.Background(), pattern, func(context.Context, *InterceptedRequest) {})
+		result <- routeResult{cancel: cancel, err: err}
+	}()
+	return result
+}
+
+func awaitRoute(t *testing.T, result <-chan routeResult) func() {
+	t.Helper()
+
+	select {
+	case got := <-result:
+		if got.err != nil {
+			t.Fatalf("page.Route() error = %v", got.err)
+		}
+		return got.cancel
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for page.Route()")
+		return nil
+	}
+}
+
+func runAsync(fn func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	return done
+}
+
+func expectFetchEnableError(t *testing.T, transport *fakeTransport, id int) {
+	t.Helper()
+
+	select {
+	case sent := <-transport.sends:
+		var msg struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(sent, &msg); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		if msg.ID != id || msg.Method != cdpfetch.CommandEnable {
+			t.Fatalf("sent id %d %s, want id %d %s", msg.ID, msg.Method, id, cdpfetch.CommandEnable)
+		}
+		transport.reads <- []byte(`{"id":` + jsonNumber(id) + `,"error":{"code":-32000,"message":"enable refused"}}`)
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for %s", cdpfetch.CommandEnable)
 	}
 }
 

@@ -11,6 +11,9 @@ import (
 	cdpfetch "github.com/albertocavalcante/navigo/cdp/proto/fetch"
 )
 
+// routeCleanupTimeout bounds the CDP calls that undo or remove a route.
+const routeCleanupTimeout = 5 * time.Second
+
 var errInterceptedRequestResolved = errors.New("intercepted request already resolved")
 
 type RouteHandler func(context.Context, *InterceptedRequest)
@@ -152,6 +155,12 @@ func (p *Page) Route(ctx context.Context, pattern string, handler RouteHandler, 
 		handler: handler,
 	}
 
+	unlock, err := p.lockRoutes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("route request: %w", err)
+	}
+	defer unlock()
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -171,25 +180,71 @@ func (p *Page) Route(ctx context.Context, pattern string, handler RouteHandler, 
 	}
 	if err := p.syncRoutes(ctx); err != nil {
 		p.removeRoute(id)
-		_ = p.stopRoutes(context.Background())
-		return nil, err
+
+		// ctx may be done, and Chrome may or may not have applied the new
+		// patterns, so put the earlier ones back on a fresh context.
+		undoCtx, undoCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
+		defer undoCancel()
+
+		return nil, errors.Join(err, p.applyRoutes(undoCtx))
 	}
 
 	cancel := func() {
 		p.removeRoute(id)
 
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), routeCleanupTimeout)
 		defer stopCancel()
 
-		if p.routeCount() == 0 {
-			_ = p.stopRoutes(stopCtx)
+		unlock, err := p.lockRoutes(stopCtx)
+		if err != nil {
 			return
 		}
+		defer unlock()
 
-		_ = p.syncRoutes(stopCtx)
+		_ = p.applyRoutes(stopCtx)
 	}
 
 	return cancel, nil
+}
+
+// lockRoutes serializes changes to the route set together with the CDP calls
+// that report it to Chrome. Without it an older set of patterns can arrive
+// last, or a last cancel can clear a route that is being added. The route loop
+// never takes this lock, so stopRoutes can wait for the loop while holding it.
+func (p *Page) lockRoutes(ctx context.Context) (func(), error) {
+	p.mu.Lock()
+	if p.routeLock == nil {
+		p.routeLock = make(chan struct{}, 1)
+	}
+	lock := p.routeLock
+	p.mu.Unlock()
+
+	unlock := func() { <-lock }
+
+	// An uncontended lock is taken even if ctx is done, so that the caller
+	// reports the error of the step that needed ctx.
+	select {
+	case lock <- struct{}{}:
+		return unlock, nil
+	default:
+	}
+
+	select {
+	case lock <- struct{}{}:
+		return unlock, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// applyRoutes makes Chrome match the registered routes. The caller must hold
+// the route lock.
+func (p *Page) applyRoutes(ctx context.Context) error {
+	if p.routeCount() == 0 {
+		return p.stopRoutes(ctx)
+	}
+
+	return p.syncRoutes(ctx)
 }
 
 func (p *Page) ensureRouteLoop() error {
@@ -238,6 +293,7 @@ func (p *Page) ensureRouteLoop() error {
 	return nil
 }
 
+// stopRoutes removes every route. The caller must hold the route lock.
 func (p *Page) stopRoutes(ctx context.Context) error {
 	p.mu.Lock()
 	cancel := p.routeCancel
@@ -265,6 +321,16 @@ func (p *Page) stopRoutes(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (p *Page) closeRoutes(ctx context.Context) error {
+	unlock, err := p.lockRoutes(ctx)
+	if err != nil {
+		return fmt.Errorf("route request: %w", err)
+	}
+	defer unlock()
+
+	return p.stopRoutes(ctx)
 }
 
 func (p *Page) syncRoutes(ctx context.Context) error {
