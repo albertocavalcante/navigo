@@ -224,5 +224,6 @@ func TestLocalBrowserHelperProcess(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profileDir, "DevToolsActivePort"), []byte("43210\n/devtools/browser/test\n"), 0o600); err != nil {
 		os.Exit(4)
 	}
-	select {}
+	// Not select{}: the runtime would report a deadlock and exit at once.
+	time.Sleep(time.Minute)
 }
