@@ -42,8 +42,7 @@ func (k *Keyboard) Press(ctx context.Context, key string) error {
 	keyDown := cdpinput.DispatchKeyEvent(cdpinput.DispatchKeyEventParamsTypeKeyDown).
 		WithKey(keySpec.key).
 		WithCode(keySpec.code).
-		WithWindowsVirtualKeyCode(keySpec.windowsVirtualKeyCode).
-		WithNativeVirtualKeyCode(keySpec.windowsVirtualKeyCode)
+		WithWindowsVirtualKeyCode(keySpec.windowsVirtualKeyCode)
 	if keySpec.text != "" {
 		keyDown = keyDown.WithText(keySpec.text).WithUnmodifiedText(keySpec.text)
 	}
@@ -54,8 +53,7 @@ func (k *Keyboard) Press(ctx context.Context, key string) error {
 	keyUp := cdpinput.DispatchKeyEvent(cdpinput.DispatchKeyEventParamsTypeKeyUp).
 		WithKey(keySpec.key).
 		WithCode(keySpec.code).
-		WithWindowsVirtualKeyCode(keySpec.windowsVirtualKeyCode).
-		WithNativeVirtualKeyCode(keySpec.windowsVirtualKeyCode)
+		WithWindowsVirtualKeyCode(keySpec.windowsVirtualKeyCode)
 	if err := keyUp.Do(ctx, k.session); err != nil {
 		return fmt.Errorf("keyboard press: %w", err)
 	}

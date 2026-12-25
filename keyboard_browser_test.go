@@ -74,8 +74,6 @@ func TestPressWithLocalChrome(t *testing.T) {
 	}
 
 	// Control characters reach the page as their named keys and edit the value.
-	// \x1b is left to the unit test: Escape navigates headless Chrome on macOS
-	// away, see https://github.com/albertocavalcante/navigo/issues/50.
 	for _, test := range []struct {
 		char, key string
 		keyCode   int
@@ -86,6 +84,7 @@ func TestPressWithLocalChrome(t *testing.T) {
 		{"\r", "Enter", 13, "ab"},
 		{"\n", "Enter", 13, "ab"},
 		{"\t", "Tab", 9, "ab"},
+		{"\x1b", "Escape", 27, "ab"},
 	} {
 		if _, err = page.Evaluate(ctx, `(() => {
 			window.seen = [];
