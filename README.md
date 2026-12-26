@@ -48,8 +48,28 @@ and Chrome looks up no names, your program does. A guarded browser therefore has
 the proxy of the system. The proxy asks for no password, so other programs on the
 machine that find its port can reach the allowed servers through it.
 
+### Decrypting the traffic
+
+```go
+launcher.Options{Guarded: true, DecryptTLS: true}
+```
+
+Your program then sees every http and https request on its way out, and `Guard`
+asks the rule about those that Chrome does not report, with an empty `ResourceType`.
+
+- The key is created for the one browser and stays in the memory of your program.
+  Chrome is told to accept it, and refuses other bad certificates as before.
+  Nothing is added to a trust store.
+- Your program checks the certificates of the servers itself, and a connection to one
+  with a bad certificate fails. Chrome's revocation lists and certificate
+  transparency are not used.
+- Servers see TLS and HTTP/1.1 as Go sends them, and some may refuse that.
+
+### Limits
+
 **It is not a sandbox.** It relies on Chrome to use that way, which the search for
-Cast devices, for one, does not. Inside TLS only the server is known. So the passkey
+Cast devices, for one, does not. Without `DecryptTLS`, only the server is known inside
+TLS. So the passkey
 `/.well-known/webauthn` lookup, the rest of an interrupted download, extensions
 and Chrome's own traffic can still reach a server that the rule has allowed. Where
 nothing at all may leave, also limit the network access of the browser process,

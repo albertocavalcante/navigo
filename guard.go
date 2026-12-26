@@ -86,10 +86,13 @@ type GuardRule func(context.Context, GuardedRequest) bool
 
 // GuardedRequest is a request that the browser is about to send.
 type GuardedRequest struct {
-	URL          string
-	Method       string
+	URL    string
+	Method string
+	// ResourceType is empty for a request that Chrome did not report, see
+	// [Browser.Guard].
 	ResourceType string
-	// Headers are the ones known so far. Chrome adds cookies later.
+	// Headers are the ones known so far. Chrome adds cookies later, so only a
+	// request that Chrome did not report has them.
 	Headers []Header
 	Body    []byte
 	// BodyIncomplete is set when Body is not known to be the whole body: it is
@@ -111,6 +114,7 @@ type guard struct {
 	gate      *egress.Gate
 	gateCheck chan struct{} // gets a value when checkGate's WebSocket arrives
 	checkHost string
+	passes    passes
 
 	contextID cdptarget.BrowserContextID
 	targetID  cdptarget.TargetID
@@ -139,7 +143,8 @@ type guard struct {
 // scheme, host and port, once rule has allowed a request to it, and refuses all
 // else. So WebSocket, WebTransport and WebRTC do not work, not even to
 // an allowed server, and this program looks up all host names. Within TLS only the
-// server is known, not the request; see below for what that leaves.
+// server is known, not the request, unless the browser was started with DecryptTLS;
+// see below for what that leaves.
 //
 // The proxy asks for no password, so another program on this machine that finds
 // its port can also reach the allowed servers through it. A connection to an
@@ -179,11 +184,39 @@ type guard struct {
 // interrupted can let requests go. If the tab itself is lost, the browser is
 // made to crash, and [Browser.Wait] and [Browser.NewPage] return [ErrGuardLost].
 //
-// Known to reach a server that rule has allowed, without being asked about:
+// With [launcher.Options.DecryptTLS] this program also sees each http and https
+// request on its way out, and asks rule about those that Chrome did not report.
+// The contract is then that no such request leaves that rule has not allowed:
+//   - A request that Chrome reported is asked about once, before it leaves. What
+//     rule allowed may leave once, within a minute, if its method and URL are the
+//     same, and it has a body or asks for a part of a file only if it did then.
+//   - Every other request is asked about when it arrives, with an empty
+//     ResourceType and the headers that are sent, cookies included. That can be one
+//     that rule has seen before: Chrome may send a request again, for example with
+//     a password, and one can wait for over a minute.
+//   - If Chrome answers a reported request from its cache, or drops it, an
+//     unreported one that is the same in all that may leave in its place, within
+//     that minute.
+//
+// Each request is judged by itself, also on a connection that others have used, and
+// what is not a request as a browser sends it ends the connection. This program
+// sends one without a body again if the server ends such a connection instead of
+// answering, as browsers do. Another program that finds the port of the proxy
+// cannot see the traffic of the browser. Its requests to allowed servers are asked
+// about as well, unless it takes the place of one as described above.
+//
+// The browser gets the status 403 for an unreported request that is stopped. A
+// server whose certificate is not valid is reported to stopped with its error, a
+// URL without a path and no Method; its requests fail in the browser.
+//
+// Without DecryptTLS, known to reach a server that rule has allowed, without being
+// asked about:
 //   - The GET for /.well-known/webauthn, when a page names the host as the relying
 //     party of a passkey.
 //   - The rest of an interrupted download, from the URL that rule allowed.
-//   - Connections opened in advance, extensions, and Chrome's own traffic.
+//   - Extensions, and Chrome's own traffic.
+//
+// Either way a connection to such a server can be opened in advance.
 //
 // Not held to those servers is what does not go through a proxy: a search for
 // Cast and other devices in the local network, and what the system does for the
@@ -315,6 +348,10 @@ func (g *guard) start(ctx context.Context) error {
 		return errors.New("the browser was not launched by this program, or what was launched has ended")
 	}
 	g.gate.OnRefusedSocket(g.refuseSocket)
+	g.gate.OnBadCertificate(func(server string, err error) {
+		go g.report(GuardedRequest{URL: server, BodyIncomplete: true}, err)
+	})
+	g.gate.Handle(g.judgeSent)
 
 	// A browser context of its own keeps websites out of the tab's renderer
 	// process, where they could crash it. It must outlive this connection.
@@ -819,6 +856,8 @@ func (g *guard) judge(ctx context.Context, held heldRequest) {
 	if allow {
 		if reason = g.gate.Allow(req.URL); reason != nil {
 			allow = false
+		} else if g.gate.Decrypts() {
+			g.passes.add(req)
 		}
 	}
 	err := g.settle(ctx, held.ID, allow)

@@ -70,7 +70,28 @@ type Options struct {
 	// before Browser.Guard, called in the same program. It makes the connections
 	// itself: the proxy of the system is not used, and Args cannot name a proxy
 	// or say how host names are resolved.
-	Guarded        bool
+	Guarded bool
+	// DecryptTLS has this program decrypt what a guarded browser sends, so that
+	// Browser.Guard asks its rule about every request, also those that Chrome does
+	// not report. It needs Guarded.
+	//
+	// This program is then the server of every HTTPS connection of the browser,
+	// with a key that it creates for this one browser and keeps in memory. Nothing
+	// is added to a trust store. The browser makes an exception for that key: it
+	// ignores all that is wrong with a certificate if the key is in its chain. For
+	// others its usual rules stay in place. The exception ends with the browser,
+	// but what it has loaded stays in UserDataDir, if that is set.
+	//
+	// This program connects to the real server and checks its certificate, as
+	// crypto/tls does it with the authorities of the system. A connection to a
+	// server without a valid one fails, and Args cannot make an exception. Chrome's
+	// additional checks, such as its revocation lists and certificate transparency,
+	// are not made. Nothing is ever passed on without being decrypted.
+	//
+	// Servers see TLS and HTTP/1.1 as Go sends them, not Chrome, and some may
+	// refuse that. Pages see the certificate of this program as a valid one. There
+	// are no client certificates.
+	DecryptTLS     bool
 	Args           []string
 	StartupTimeout time.Duration
 	Stdout         io.Writer
@@ -297,6 +318,14 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if err := validateAdditionalArgs(opts.Args); err != nil {
 		return nil, err
 	}
+	if opts.DecryptTLS {
+		if !opts.Guarded {
+			return nil, errors.New("start browser process: DecryptTLS needs Guarded")
+		}
+		if err := checkDecryptArgs(opts.Args); err != nil {
+			return nil, err
+		}
+	}
 	if opts.Guarded {
 		if opts.Pipe {
 			return nil, errors.New("start browser process: Guarded cannot be used with Pipe")
@@ -336,7 +365,7 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 			cleanup()
 			return nil, guardErr
 		}
-		gate, err = egress.Open()
+		gate, err = egress.Open(opts.DecryptTLS)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("start browser process: %w", err)

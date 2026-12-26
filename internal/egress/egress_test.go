@@ -19,7 +19,7 @@ import (
 
 func openGate(t *testing.T) *Gate {
 	t.Helper()
-	gate, err := Open()
+	gate, err := Open(false)
 	if err != nil {
 		t.Fatal(err)
 	}
