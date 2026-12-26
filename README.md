@@ -43,9 +43,10 @@ extensions.
 Web traffic then goes only through your program, and only to servers (scheme, host
 and port) to which the rule has allowed a request. That stops what
 Chrome never asks about: WebSocket, WebTransport and WebRTC do not work at all,
-and names are not looked up. A guarded browser therefore has no network before
+and Chrome looks up no names, your program does. A guarded browser therefore has no network before
 `Guard`, which must be called in the program that launched it, and does not use
-the proxy of the system.
+the proxy of the system. The proxy asks for no password, so other programs on the
+machine that find its port can reach the allowed servers through it.
 
 **It is not a sandbox.** It relies on Chrome to use that way, which the search for
 Cast devices, for one, does not. Inside TLS only the server is known. So the passkey
