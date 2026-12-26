@@ -146,12 +146,6 @@ func absolutePath(path string) (string, error) {
 // wait started is replaced, the error matches [ErrStaleReference]. Dialogs of
 // cross-origin iframes that run in another process, and of the File System
 // Access API, are not reported.
-//
-// Do not navigate the page during a wait if you can avoid it. In headless
-// Chrome, many waits that raced a navigation have left the browser no longer
-// answering, new tabs included. It also happened with the dialog handled by
-// raw protocol calls instead of this method; see
-// https://github.com/albertocavalcante/navigo/issues/83.
 func (p *Page) WaitForFileChooser(ctx context.Context, open func() error) (field *Element, err error) {
 	if open == nil {
 		return nil, errors.New("wait for file chooser: nil open function")
