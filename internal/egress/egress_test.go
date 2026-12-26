@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -257,7 +258,7 @@ func TestAllowReportsUnreadableServer(t *testing.T) {
 }
 
 // connected returns both ends of a connection through a gate.
-func connected(t *testing.T) (gate *Gate, browser net.Conn, server *net.TCPConn) {
+func connected(t *testing.T, set ...func(*Gate)) (gate *Gate, browser net.Conn, server *net.TCPConn) {
 	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -265,6 +266,9 @@ func connected(t *testing.T) (gate *Gate, browser net.Conn, server *net.TCPConn)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	gate = openGate(t)
+	for _, f := range set {
+		f(gate)
+	}
 	allow(t, gate, "http://"+listener.Addr().String())
 	browser, code := ask(t, gate, "http", 1, []byte{127, 0, 0, 1}, uint16(listener.Addr().(*net.TCPAddr).Port)) //nolint:gosec // A port.
 	if code != replyOK {
@@ -279,11 +283,9 @@ func connected(t *testing.T) (gate *Gate, browser net.Conn, server *net.TCPConn)
 	return gate, browser, accepted.(*net.TCPConn)
 }
 
-func TestGateEndsWithTheBrowser(t *testing.T) {
-	t.Parallel()
-
-	gate, browser, _ := connected(t) // the server never closes
-	_ = browser.Close()
+// ends fails unless the gate lets go of all connections soon.
+func ends(t *testing.T, gate *Gate) {
+	t.Helper()
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		gate.mu.Lock()
 		left := len(gate.conns)
@@ -294,6 +296,85 @@ func TestGateEndsWithTheBrowser(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d connections are left", left)
 		}
+	}
+}
+
+func TestGateEndsWithTheBrowser(t *testing.T) {
+	t.Parallel()
+
+	gate, browser, _ := connected(t) // the server never closes
+	_ = browser.Close()
+	ends(t, gate)
+}
+
+// upload sends more than the buffers on the way can take from a server that does
+// not read.
+func upload(t *testing.T, browser net.Conn) {
+	t.Helper()
+	_ = browser.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := browser.Write(make([]byte, 64<<20)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write() error = %v, want the upload to be stuck", err)
+	}
+}
+
+// The end of the browser cannot be seen behind an upload that is stuck.
+func TestGateEndsWhenTheServerStopsReading(t *testing.T) {
+	t.Parallel()
+
+	gate, browser, _ := connected(t, func(g *Gate) { g.stall = time.Second })
+	upload(t, browser)
+	_ = browser.Close()
+	ends(t, gate)
+}
+
+// An answer that cannot be passed on shows that the browser is gone.
+func TestGateEndsAStuckUploadWithAnAnswer(t *testing.T) {
+	t.Parallel()
+
+	gate, browser, server := connected(t)
+	upload(t, browser)
+	_ = browser.Close()
+	go func() {
+		for {
+			if _, err := server.Write([]byte("more")); err != nil {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	ends(t, gate)
+}
+
+// The browser has sent all and closed its side, and the server takes longer for
+// it than it may take nothing.
+func TestGatePassesOnSlowUpload(t *testing.T) {
+	t.Parallel()
+
+	_, browser, server := connected(t, func(g *Gate) { g.stall = time.Second })
+	_ = server.SetReadBuffer(64 << 10)
+	const size = 16 << 20
+	sent := make(chan error, 1)
+	go func() {
+		_, err := browser.Write(make([]byte, size))
+		sent <- errors.Join(err, browser.(*net.TCPConn).CloseWrite())
+	}()
+
+	_ = server.SetReadDeadline(time.Now().Add(30 * time.Second))
+	buf := make([]byte, 1<<20)
+	got := 0
+	for {
+		time.Sleep(150 * time.Millisecond)
+		n, err := io.ReadFull(server, buf)
+		got += n
+		if err != nil {
+			if got != size || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+				t.Errorf("the server read %d bytes, then %v, want %d", got, err, size)
+			}
+			break
+		}
+	}
+	if err := <-sent; err != nil {
+		t.Error(err)
 	}
 }
 
@@ -328,6 +409,29 @@ func TestGatePassesOnReset(t *testing.T) {
 	_ = server.Close()
 	if _, err := browser.Read(make([]byte, 1)); err == nil || errors.Is(err, io.EOF) {
 		t.Errorf("Read() error = %v, want a reset", err)
+	}
+}
+
+func TestStallWriter(t *testing.T) {
+	t.Parallel()
+
+	const limit = time.Second
+	for name, reads := range map[string]int{"slow": 8, "stopped": 2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			near, far := net.Pipe()
+			t.Cleanup(func() { _, _ = near.Close(), far.Close() })
+			go func() {
+				for range reads {
+					time.Sleep(limit / 4)
+					_, _ = far.Read(make([]byte, 1))
+				}
+			}()
+			n, err := stallWriter{near, limit}.Write(make([]byte, 8))
+			if n != reads || (reads == 8) != (err == nil) || (err != nil && !errors.Is(err, os.ErrDeadlineExceeded)) {
+				t.Errorf("Write() = %d, %v after %d reads of a byte", n, err, reads)
+			}
+		})
 	}
 }
 
