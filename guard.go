@@ -143,8 +143,8 @@ type guard struct {
 //
 // The proxy asks for no password, so another program on this machine that finds
 // its port can also reach the allowed servers through it. A connection to an
-// allowed server that stops reading during an upload is held until that server
-// or the browser ends.
+// allowed server that takes nothing of an upload for 5 to 10 minutes is ended,
+// also if the browser is still waiting for it.
 //
 // It is not a sandbox: it relies on Chrome to follow its command line. Where
 // nothing at all may leave, limit the network access of the browser process as

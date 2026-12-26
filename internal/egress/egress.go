@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ const (
 	handshakeTimeout = 10 * time.Second
 	dialTimeout      = 30 * time.Second
 	closeTimeout     = time.Second
+	stallTimeout     = 5 * time.Minute
 )
 
 // Replies of a SOCKS5 server, from RFC 1928.
@@ -52,6 +54,7 @@ type Gate struct {
 	closed  bool
 	dial    DialFunc
 	refused func(address string)
+	stall   time.Duration // how long a server may take nothing of an upload
 }
 
 // other is what Chrome uses for ws and wss, whose servers it asks for like for
@@ -69,7 +72,7 @@ func Open() (*Gate, error) {
 	g := &Gate{
 		listeners: make(map[string]net.Listener), ctx: ctx, cancel: cancel,
 		allowed: make(map[string]bool), conns: make(map[net.Conn]struct{}),
-		dial: (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		dial: (&net.Dialer{Timeout: dialTimeout}).DialContext, stall: stallTimeout,
 	}
 	for _, scheme := range []string{"http", "https", other} {
 		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -240,7 +243,7 @@ func (g *Gate) handle(scheme string, browser net.Conn) {
 	}
 
 	g.mu.Lock()
-	allowed, dial, refused := g.allowed[scheme+"://"+target], g.dial, g.refused
+	allowed, dial, refused, stall := g.allowed[scheme+"://"+target], g.dial, g.refused, g.stall
 	g.mu.Unlock()
 	if !allowed {
 		if scheme == other && refused != nil {
@@ -277,7 +280,7 @@ func (g *Gate) handle(scheme string, browser net.Conn) {
 		}
 	}
 	_ = browser.SetDeadline(time.Time{})
-	relay(browser, server)
+	relay(browser, server, stall)
 }
 
 // readTarget reads what a SOCKS5 client sends up to the address it wants, and
@@ -388,11 +391,32 @@ func (r *recorder) Read(p []byte) (int, error) {
 
 func (r *recorder) Write(p []byte) (int, error) { return len(p), nil }
 
+// stallWriter fails a write when the other side takes nothing of it for limit,
+// however long all of it takes.
+type stallWriter struct {
+	conn  net.Conn
+	limit time.Duration
+}
+
+func (w stallWriter) Write(p []byte) (int, error) {
+	written := 0
+	for {
+		_ = w.conn.SetWriteDeadline(time.Now().Add(w.limit))
+		n, err := w.conn.Write(p[written:])
+		written += n
+		if n == 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			return written, err
+		}
+	}
+}
+
 // relay copies both ways until one side is done, and a short while longer.
-func relay(browser, server net.Conn) {
+func relay(browser, server net.Conn, stall time.Duration) {
 	var both sync.WaitGroup
 	both.Go(func() {
-		if _, err := io.Copy(server, browser); err == nil {
+		// While a write to the server is stuck, nothing is read from the browser,
+		// so the browser being gone cannot be seen. Only a limit ends that.
+		if _, err := io.Copy(stallWriter{server, stall}, browser); err == nil {
 			closeWrite(server)
 		}
 		// Chrome closes a connection as a whole, so nobody waits for the rest.
@@ -405,6 +429,8 @@ func relay(browser, server net.Conn) {
 				_ = tcp.SetLinger(0)
 			}
 			_ = browser.Close()
+			// An upload has nowhere to go either, and may be stuck.
+			_ = server.Close()
 			return
 		}
 		// An answer can come before the upload is over. Closing at once would
