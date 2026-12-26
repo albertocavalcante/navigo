@@ -163,7 +163,8 @@ func waitObserverCounts(t *testing.T, o *NetworkObserver, want uint64) {
 	deadline := time.Now().Add(time.Second)
 	for {
 		stats := o.Stats()
-		if stats.Delivered+stats.Dropped+stats.Rejected >= want {
+		if stats.Delivered+stats.Dropped+stats.Rejected >= want &&
+			stats.RawDelivered+stats.RawDropped >= want {
 			return
 		}
 		if time.Now().After(deadline) {
