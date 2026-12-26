@@ -141,11 +141,12 @@ func absolutePath(path string) (string, error) {
 //
 //	field, err := page.WaitForFileChooser(ctx, func() error { return button.Click(ctx) })
 //
-// It waits until ctx ends, so give ctx a deadline. Calls on one page take turns,
-// and open must not call it again. If the document that was current when the
-// wait started is replaced, the error matches [ErrStaleReference]. Dialogs of
-// cross-origin iframes that run in another process, and of the File System
-// Access API, are not reported.
+// It waits until ctx ends, so give ctx a deadline. Calls on one page take
+// turns, and open must not call it again. A chooser that opens after the
+// document current at the start of the wait has been replaced fails with an
+// error matching [ErrStaleReference]. Dialogs of cross-origin iframes that
+// run in another process, and of the File System Access API, are not
+// reported.
 func (p *Page) WaitForFileChooser(ctx context.Context, open func() error) (field *Element, err error) {
 	if open == nil {
 		return nil, errors.New("wait for file chooser: nil open function")
