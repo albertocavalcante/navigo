@@ -18,6 +18,7 @@ import (
 
 	cdpdom "github.com/albertocavalcante/navigo/cdp/proto/dom"
 	cdptarget "github.com/albertocavalcante/navigo/cdp/proto/target"
+	"github.com/albertocavalcante/navigo/internal/egress"
 	"github.com/albertocavalcante/navigo/launcher"
 )
 
@@ -114,7 +115,7 @@ func (l *guardLog) record(req GuardedRequest, reason error) {
 		l.stopped, l.reasons = make(map[string]GuardedRequest), make(map[string]error)
 	}
 	name := req.URL
-	if parsed, err := url.Parse(req.URL); err == nil {
+	if parsed, err := url.Parse(req.URL); err == nil && parsed.Scheme != "" {
 		name = strings.TrimPrefix(parsed.Path, "/sink/")
 	}
 	l.stopped[name], l.reasons[name] = req, reason
@@ -224,6 +225,8 @@ func TestGuardStopsEverySender(t *testing.T) {
 	t.Run("without a guard", func(t *testing.T) {
 		ctx, _, browser := launchForGuard(t, launcher.Options{})
 		server := newGuardServer(t)
+		allowBeforeGuard(ctx, t, browser, server.URL)
+		allowBeforeGuard(ctx, t, browser, strings.Replace(server.URL, "127.0.0.1", "localhost", 1))
 		page, err := browser.NewPage(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -528,6 +531,20 @@ func TestGuardClosesBrowserWhenItsTabIsLost(t *testing.T) {
 	}
 }
 
+// allowBeforeGuard lets a guarded browser reach a server without a rule.
+func allowBeforeGuard(ctx context.Context, t *testing.T, browser *Browser, address string) {
+	t.Helper()
+	var info struct {
+		CommandLine string `json:"commandLine"`
+	}
+	if err := browser.conn.RootSession().Call(ctx, "SystemInfo.getInfo", nil, &info); err != nil {
+		t.Fatal(err)
+	}
+	if err := egress.Find(info.CommandLine).Allow(address); err != nil {
+		t.Fatal(err)
+	}
+}
+
 const registerAndLeave = `navigator.serviceWorker.register("/service.js").then(() => navigator.serviceWorker.ready).then(() => 1)`
 
 // stopServiceWorkers ends the running ones, which are not listed as open then.
@@ -581,6 +598,7 @@ func TestGuardClosesBrowserWhenItCannotBeSet(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tt.before != "" {
+				allowBeforeGuard(ctx, t, browser, server.URL)
 				if _, err := page.Goto(ctx, server.URL+"/lib.js"); err != nil {
 					t.Fatal(err)
 				}

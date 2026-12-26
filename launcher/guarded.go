@@ -34,7 +34,9 @@ type featureList struct {
 
 func guardedFeatures() []featureList {
 	return []featureList{
-		{"--disable-features", "--enable-features", []string{"BackgroundFetch", "FedCm", "Reporting", "NetworkErrorLogging", "WebPayments"}},
+		{"--disable-features", "--enable-features", []string{"BackgroundFetch", "FedCm", "Reporting", "NetworkErrorLogging", "WebPayments",
+			// It lets WebRTC ask the local network for the .local names a page picks.
+			"WebRtcHideLocalIpsWithMdns"}},
 		{"--disable-blink-features", "--enable-blink-features", []string{"BackgroundFetch", "FedCm", "PaymentRequest"}},
 	}
 }
@@ -55,6 +57,8 @@ func guardedArgs(args []string) ([]string, error) {
 		_, value, _ := strings.Cut(strings.TrimSpace(arg), "=")
 		switch name {
 		case "--profile-directory", "--profile-email", "--guest", // another profile
+			"--proxy-server", "--proxy-bypass-list", "--proxy-pac-url", "--proxy-auto-detect", "--no-proxy-server", // another way out
+			"--host-resolver-rules", "--host-rules", "--webrtc-ip-handling-policy", "--force-webrtc-ip-handling-policy",
 			"--": // what follows it is not read as a switch
 			return nil, fmt.Errorf("browser argument %q cannot be used with Guarded", arg)
 		}
