@@ -3,13 +3,16 @@
 //
 // Chrome is told to use one address for http, one for https and one for all
 // else, which is how WebSockets are told apart from requests. What is inside a
-// TLS connection stays unknown, so a server is allowed as a whole.
+// TLS connection stays unknown, so a server is allowed as a whole. A gate opened
+// to decrypt is the server of those connections itself, and has a [Handler]
+// answer each request.
 package egress
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -55,6 +58,11 @@ type Gate struct {
 	dial    DialFunc
 	refused func(address string)
 	stall   time.Duration // how long a server may take nothing of an upload
+
+	identity *identity // nil unless the gate decrypts
+	handler  Handler
+	roots    *x509.CertPool // nil for the ones of the system
+	badCert  func(server string, err error)
 }
 
 // other is what Chrome uses for ws and wss, whose servers it asks for like for
@@ -66,13 +74,21 @@ var (
 	open   = make(map[*Gate]struct{})
 )
 
-// Open starts a gate, which works until Close.
-func Open() (*Gate, error) {
+// Open starts a gate, which works until Close. With decrypt it sees each request
+// rather than only the server.
+func Open(decrypt bool) (*Gate, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Gate{
 		listeners: make(map[string]net.Listener), ctx: ctx, cancel: cancel,
 		allowed: make(map[string]bool), conns: make(map[net.Conn]struct{}),
 		dial: (&net.Dialer{Timeout: dialTimeout}).DialContext, stall: stallTimeout,
+	}
+	if decrypt {
+		var err error
+		if g.identity, err = newIdentity(); err != nil {
+			cancel()
+			return nil, fmt.Errorf("open the guard's proxy: %w", err)
+		}
 	}
 	for _, scheme := range []string{"http", "https", other} {
 		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
@@ -118,7 +134,7 @@ func (g *Gate) proxyRules() string {
 // Switches are the ones that leave Chrome no other way out. A proxy also turns
 // off WebTransport, which cannot use one.
 func (g *Gate) Switches() []string {
-	return []string{
+	switches := []string{
 		"--proxy-server=" + g.proxyRules(),
 		// Without this, Chrome connects to the loopback interface by itself.
 		"--proxy-bypass-list=<-loopback>",
@@ -126,37 +142,60 @@ func (g *Gate) Switches() []string {
 		"--webrtc-ip-handling-policy=disable_non_proxied_udp",
 		"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
 	}
+	if g.identity != nil {
+		// Chrome accepts this key for any server, and still refuses all others.
+		switches = append(switches, "--ignore-certificate-errors-spki-list="+g.identity.fingerprint)
+	}
+
+	return switches
 }
 
 // Allow lets the browser connect to the server of an http or https URL from now
 // on. URLs of other schemes need no server, and an error means that the server of
 // this one cannot be told.
 func (g *Gate) Allow(rawURL string) error {
+	server, _, err := Split(rawURL)
+	if err != nil || server == "" {
+		return err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowed[server] = true
+
+	return nil
+}
+
+var defaultPorts = map[string]string{"http": "80", "https": "443"}
+
+// Split returns the server of an http or https URL, as scheme://host:port, and
+// what a browser asks that server for, which leaves out the fragment. Both are
+// empty for a URL of another scheme.
+func Split(rawURL string) (server, target string, err error) {
 	scheme, rest, _ := strings.Cut(rawURL, "://")
-	port := map[string]string{"http": "80", "https": "443"}[scheme]
+	port := defaultPorts[scheme]
 	if port == "" {
-		return nil
+		return "", "", nil
 	}
 	// Chrome sends paths that Go does not accept, such as "/100%".
 	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
-		rest = rest[:end]
+		rest, target = rest[:end], rest[end:]
+	}
+	target, _, _ = strings.Cut(target, "#")
+	if !strings.HasPrefix(target, "/") {
+		target = "/" + target
 	}
 	parsed, err := url.Parse(scheme + "://" + rest)
 	if err != nil {
-		return fmt.Errorf("read the server of a URL: %w", err)
+		return "", "", fmt.Errorf("read the server of a URL: %w", err)
 	}
 	if parsed.Hostname() == "" {
-		return errors.New("read the server of a URL: it has none")
+		return "", "", errors.New("read the server of a URL: it has none")
 	}
 	if parsed.Port() != "" {
 		port = parsed.Port()
 	}
 
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.allowed[scheme+"://"+address(parsed.Hostname(), port)] = true
-
-	return nil
+	return scheme + "://" + address(parsed.Hostname(), port), target, nil
 }
 
 func address(host, port string) string {
@@ -263,6 +302,10 @@ func (g *Gate) handle(scheme string, browser net.Conn) {
 		return
 	}
 	defer g.release(server)
+	if g.identity != nil {
+		g.intercept(scheme, target, browser, server)
+		return
+	}
 
 	_ = browser.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err = reply(browser, replyOK); err != nil {

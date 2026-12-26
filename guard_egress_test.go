@@ -92,13 +92,14 @@ func (s sniffer) Accept() (net.Conn, error) {
 // egressServers are an HTTP, an HTTPS and a UDP server on the loopback address.
 type egressServers struct {
 	arrivals
+	authority     *testAuthority
 	plain, secure *httptest.Server
 	udp           map[string]string // ports by name
 }
 
 func newEgressServers(t *testing.T) *egressServers {
 	t.Helper()
-	s := &egressServers{udp: make(map[string]string)}
+	s := &egressServers{authority: newTestAuthority(t), udp: make(map[string]string)}
 	handler := func(name string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
@@ -121,14 +122,16 @@ func newEgressServers(t *testing.T) *egressServers {
 	s.secure = httptest.NewUnstartedServer(handler("secure"))
 	s.secure.Listener = sniffer{s.secure.Listener, "secure", &s.arrivals}
 	s.secure.Config.ErrorLog = log.New(io.Discard, "", 0) // for those that do not speak TLS
-	s.secure.TLS = &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+	s.secure.TLS = s.authority.config()
+	s.secure.TLS.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 		if len(hello.SupportedProtos) == 0 {
 			s.add("TLS for no protocol")
 		}
 		s.add("TLS for " + hello.ServerName)
 
-		return nil, nil //nolint:nilnil // It means to go on with this one.
-	}}
+		// httptest has a certificate of its own for connections to an address.
+		return s.authority.config(), nil
+	}
 	s.secure.StartTLS()
 	t.Cleanup(s.secure.Close)
 
@@ -244,22 +247,27 @@ func TestGuardClosesOtherChannels(t *testing.T) {
 		"UDP for stun", "UDP for turn", "UDP for ice", "STUN over TCP at plain", "STUN over TCP at secure",
 		"TLS for no protocol", "TLS for pre.test", "GET passkey.test/.well-known/webauthn",
 	}
-	for _, guarded := range []bool{false, true} {
-		t.Run(fmt.Sprintf("guarded=%t", guarded), func(t *testing.T) {
+	for _, mode := range []string{"unguarded", "guarded", "decrypted"} {
+		t.Run(mode, func(t *testing.T) {
+			guarded, decrypted := mode != "unguarded", mode == "decrypted"
 			servers := newEgressServers(t)
 			netLog := filepath.Join(t.TempDir(), "net.json")
-			args := []string{"--ignore-certificate-errors", "--log-net-log=" + netLog}
+			args := []string{"--log-net-log=" + netLog}
+			if !decrypted {
+				args = append(args, "--ignore-certificate-errors")
+			}
 			if !guarded {
 				args = append(args, "unguarded", "--host-resolver-rules=MAP *.test:443 "+servers.secure.Listener.Addr().String()+
 					", MAP *.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
 			}
-			ctx, _, browser := launchForGuard(t, launcher.Options{Args: args})
+			ctx, _, browser := launchForGuard(t, launcher.Options{Args: args, DecryptTLS: decrypted})
 			asked := &guardLog{}
 			dialed := &arrivals{}
 			if guarded {
 				if err := browser.Guard(ctx, asked.rule, asked.record); err != nil {
 					t.Fatal(err)
 				}
+				browser.guard.gate.SetRoots(servers.authority.roots())
 				browser.guard.gate.SetDial(func(ctx context.Context, network, address string) (net.Conn, error) {
 					dialed.add(address)
 					return servers.dial(ctx, network, address)
@@ -452,8 +460,9 @@ func TestGuardRefusesBrowserWithAnotherWayOut(t *testing.T) {
 	}
 }
 
-// These requests still reach a server that the rule has allowed, without being
-// asked about. If this fails because one no longer does, the documentation of
+// Without DecryptTLS these requests still reach a server that the rule has
+// allowed, without being asked about; see TestDecryptAsksAboutUnreportedRequests.
+// If this fails because one no longer does, the documentation of
 // Guard can promise more.
 func TestGuardKnownGaps(t *testing.T) {
 	servers := &arrivals{}

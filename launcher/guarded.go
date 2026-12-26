@@ -90,6 +90,19 @@ func guardedArgs(args []string) ([]string, error) {
 	return result, nil
 }
 
+// checkDecryptArgs refuses what would have Chrome accept other certificates than
+// the one of the proxy, or not that one.
+func checkDecryptArgs(args []string) error {
+	for _, arg := range args {
+		switch switchName(arg) {
+		case "--ignore-certificate-errors", "--ignore-certificate-errors-spki-list", "--allow-insecure-localhost":
+			return fmt.Errorf("browser argument %q cannot be used with DecryptTLS", arg)
+		}
+	}
+
+	return nil
+}
+
 // prepareGuardedProfile removes what makes a browser send requests that cannot
 // be stopped, and for which there is no switch. It changes nothing unless it can
 // tell that all of it belongs to this profile, which is not in use.
