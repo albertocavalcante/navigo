@@ -34,8 +34,9 @@ const (
 	lateWrites = time.Second
 )
 
-// ErrPipeUnsupported reports that [Options.Pipe] cannot be used on this
-// platform. Windows passes the pipes as handles, which is not implemented.
+// ErrPipeUnsupported reported that [Options.Pipe] could not be used on Windows.
+//
+// Deprecated: every platform supports a pipe now, and nothing returns it.
 var ErrPipeUnsupported = errors.New("remote debugging over a pipe is not supported on this platform")
 
 var errEarlierEndpoint = errors.New("DevToolsActivePort is left from an earlier browser; the profile may be in use")
@@ -72,8 +73,9 @@ type Options struct {
 	// Pipe connects over --remote-debugging-pipe instead of a port, so no
 	// other program on the machine can reach the browser over the network.
 	// [Process.Transport] carries the connection and [Process.RemoteURL] is
-	// empty. Closing the transport ends the browser. It is not supported on
-	// Windows.
+	// empty. Closing the transport ends the browser. On Windows the browser
+	// inherits the pipe as handles, and a context that ends while a message is
+	// blocked part way closes the pipe even if none of it was sent.
 	Pipe bool
 	// MaxMessageSize caps one CDP message over the pipe, in bytes. Zero means
 	// 64 MiB. A larger message from the browser closes the pipe, which ends the
@@ -214,13 +216,18 @@ func exitGrace() time.Duration {
 }
 
 // requestExit starts the shutdown that Close then waits for. Windows cannot
-// deliver an interrupt, so there the browser is asked over CDP, and killed at
-// once if it cannot be asked.
+// deliver an interrupt, so there a browser on a pipe has the pipe closed, and
+// one on a port is asked over CDP, and killed at once if it cannot be asked.
 func (p *Process) requestExit() error {
 	if runtime.GOOS != "windows" {
 		if err := p.cmd.Process.Signal(os.Interrupt); !isProcessGone(err) {
 			return fmt.Errorf("interrupt browser process: %w", err)
 		}
+		return nil
+	}
+	if p.pipe != nil {
+		// A browser ends itself when its pipe closes. Close reports the error.
+		_ = p.pipe.Close()
 		return nil
 	}
 	if p.askToClose() {
@@ -274,10 +281,6 @@ func (p *Process) askToClose() bool {
 func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if err := validateAdditionalArgs(opts.Args); err != nil {
 		return nil, err
-	}
-	// Refused before anything is created: exec.Cmd passes no files on Windows.
-	if opts.Pipe && runtime.GOOS == "windows" {
-		return nil, fmt.Errorf("start browser process: %w", ErrPipeUnsupported)
 	}
 	if opts.Guarded {
 		if opts.Pipe {
@@ -375,32 +378,6 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	return process, nil
 }
 
-// attachPipe gives cmd the two pipes of --remote-debugging-pipe: the browser
-// reads commands from descriptor 3 and writes to descriptor 4. It returns our
-// ends as a transport, and the browser's ends to close once it has started.
-func attachPipe(cmd *exec.Cmd, maxMessage int64) (*pipe.Conn, []*os.File, error) {
-	// ExtraFiles start at descriptor 3, so another file would take its place.
-	if len(cmd.ExtraFiles) != 0 {
-		return nil, nil, errors.New("open browser pipe: the command already passes files, and the pipe needs descriptors 3 and 4")
-	}
-	browserIn, commands, err := os.Pipe()
-	if err != nil {
-		return nil, nil, fmt.Errorf("open browser pipe: %w", err)
-	}
-	replies, browserOut, err := os.Pipe()
-	if err != nil {
-		closeFiles([]*os.File{browserIn, commands})
-		return nil, nil, fmt.Errorf("open browser pipe: %w", err)
-	}
-	conn, err := pipe.New(replies, commands, maxMessage)
-	if err != nil {
-		closeFiles([]*os.File{browserIn, commands, replies, browserOut})
-		return nil, nil, err
-	}
-	cmd.ExtraFiles = []*os.File{browserIn, browserOut}
-	return conn, cmd.ExtraFiles, nil
-}
-
 func closeFiles(files []*os.File) {
 	for _, file := range files {
 		_ = file.Close()
@@ -422,7 +399,7 @@ func waitForPipe(ctx context.Context, transport cdp.Transport, timeout time.Dura
 	for {
 		data, err := transport.Read(waitCtx)
 		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.EPIPE) {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || isPipeClosedByPeer(err) {
 				return fmt.Errorf("wait for the browser to answer: it closed the pipe (the profile may be in use): %w", err)
 			}
 			return fmt.Errorf("wait for the browser to answer: %w", err)

@@ -110,7 +110,7 @@ connection.
 
 ```go
 process, err := launcher.Local{}.Launch(ctx, launcher.Options{Pipe: true})
-if err != nil { /* launcher.ErrPipeUnsupported on Windows */ }
+if err != nil { /* ... */ }
 defer process.Close()
 
 browser, err := navigo.ConnectTransport(ctx, process.Transport())
@@ -119,8 +119,13 @@ defer browser.Close() // closing the pipe also ends the browser
 ```
 
 The port stays the default, for named profiles too: `Process.RemoteURL` is
-empty over a pipe, no second process can attach or reconnect, and Windows is not
-supported.
+empty over a pipe, and no second process can attach or reconnect.
+
+On Windows the browser inherits the two pipes as handles
+(`--remote-debugging-io-pipes`). There a context that ends while a message is
+blocked in the pipe always closes it, which ends the browser: Windows does not
+report how much of a cancelled write was sent. A message has 1s to go through
+first.
 
 A reply or event above `Options.MaxMessageSize` (64 MiB by default) closes the
 pipe and so ends the browser. Raise it for very large PDFs or screenshots.

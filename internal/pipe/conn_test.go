@@ -1,7 +1,3 @@
-//go:build !windows
-
-// Anonymous pipes on Windows take no deadlines, so Conn refuses them there.
-
 package pipe
 
 import (
@@ -20,17 +16,9 @@ import (
 // newTestConn returns a Conn and the browser's ends of its two pipes.
 func newTestConn(t *testing.T, maxMessage int64) (conn *Conn, fromConn, toConn *os.File) {
 	t.Helper()
-	fromConn, connOut, err := os.Pipe()
+	conn, fromConn, toConn, err := NewPair(maxMessage)
 	if err != nil {
-		t.Fatalf("Pipe() error = %v", err)
-	}
-	connIn, toConn, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("Pipe() error = %v", err)
-	}
-	conn, err = New(connIn, connOut, maxMessage)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
+		t.Fatalf("NewPair() error = %v", err)
 	}
 	t.Cleanup(func() {
 		_ = conn.Close()
@@ -257,7 +245,8 @@ func TestFailedSendMakesReadFail(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Read() did not fail after the failed Send")
 	}
-	if err := fromConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	// The browser's end takes no deadline on Windows.
+	if err := fromConn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, os.ErrNoDeadline) {
 		t.Fatalf("SetReadDeadline() error = %v", err)
 	}
 	if _, err := io.Copy(io.Discard, fromConn); err != nil {
@@ -372,39 +361,6 @@ func TestContextEndingMidWriteLeavesASlowPeerConnected(t *testing.T) {
 	}
 }
 
-// With the pipe already full nothing of the message gets in, so the stream is
-// intact however long the peer stays away.
-func TestSendThatWritesNothingLeavesTheConnectionOpen(t *testing.T) {
-	conn, fromConn, _ := newTestConn(t, 0)
-	if err := conn.out.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
-		t.Fatalf("SetWriteDeadline() error = %v", err)
-	}
-	filled, err := conn.out.Write(make([]byte, 8<<20))
-	if !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("filling the pipe: %v", err)
-	}
-	if err := conn.out.SetWriteDeadline(time.Time{}); err != nil {
-		t.Fatalf("SetWriteDeadline() error = %v", err)
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if err := conn.Send(ctx, []byte("no")); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Send() error = %v, want context.DeadlineExceeded", err)
-	}
-
-	reader := bufio.NewReader(fromConn)
-	if _, err := reader.Discard(filled); err != nil {
-		t.Fatalf("Discard() error = %v", err)
-	}
-	if err := conn.Send(testContext(t), []byte("yes")); err != nil {
-		t.Fatalf("next Send() error = %v", err)
-	}
-	if got, err := reader.ReadString(0); err != nil || got != "yes\x00" {
-		t.Fatalf("peer read (%q, %v), want only yes", got, err)
-	}
-}
-
 // A sender waiting for another to finish must still notice its context.
 func TestQueuedSendHonoursContext(t *testing.T) {
 	conn, _, _ := newTestConn(t, 0)
@@ -481,4 +437,39 @@ func TestNewRefusesFilesWithoutDeadlines(t *testing.T) {
 	if _, err := New(file, file, 0); err == nil {
 		t.Fatal("New() over a plain file error = nil")
 	}
+}
+
+// Read contexts that end while the peer is writing must lose no message.
+func TestCancelledReadsLoseNothing(t *testing.T) {
+	conn, _, toConn := newTestConn(t, 0)
+	const messages = 20000
+	go func() {
+		for i := range messages {
+			// The test may have ended: cleanup closes the pipe.
+			if _, err := io.WriteString(toConn, fmt.Sprintf("message %d\x00", i)); err != nil {
+				return
+			}
+			if i%200 == 0 {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	overall := testContext(t)
+	ended := 0
+	for i, next := 0, 0; next < messages; i++ {
+		ctx, cancel := context.WithTimeout(overall, time.Duration(i%50)*20*time.Microsecond)
+		got, err := conn.Read(ctx)
+		cancel()
+		switch {
+		case errors.Is(err, context.DeadlineExceeded) && overall.Err() == nil:
+			ended++
+		case err != nil:
+			t.Fatalf("Read() error = %v at message %d", err, next)
+		case string(got) != fmt.Sprintf("message %d", next):
+			t.Fatalf("Read() = %q, want message %d", got, next)
+		default:
+			next++
+		}
+	}
+	t.Logf("%d reads ended with their context", ended)
 }

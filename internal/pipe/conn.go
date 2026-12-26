@@ -10,9 +10,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
+
+// writeCountTrusted reports that a canceled write says how much it wrote. On
+// Windows it can report 0 bytes although the peer has received some.
+const writeCountTrusted = runtime.GOOS != "windows"
 
 // DefaultMaxMessageSize is the largest message accepted in either direction,
 // the same as over a WebSocket.
@@ -79,9 +84,9 @@ func New(in, out *os.File, maxMessage int64) (*Conn, error) {
 // ends before the write starts, leaves the connection usable. A message being
 // written when ctx ends has writeGrace to finish, and Send then returns nil. If
 // the grace runs out with nothing written, Send returns ctx's error and the
-// connection stays usable. Any other failed write closes it, because part of
-// the message may be in the pipe, and every later Send and Read returns that
-// failure.
+// connection stays usable, except on Windows, which cannot tell that nothing
+// was written. Any other failed write closes it, because part of the message
+// may be in the pipe, and every later Send and Read returns that failure.
 func (c *Conn) Send(ctx context.Context, data []byte) error {
 	if int64(len(data)) > c.maxMessage {
 		return fmt.Errorf("send CDP pipe message: %w (limit %d bytes)", ErrMessageTooLarge, c.maxMessage)
@@ -120,7 +125,7 @@ func (c *Conn) Send(ctx context.Context, data []byte) error {
 		err = ctxErr
 	}
 	err = fmt.Errorf("send CDP pipe message: %w", err)
-	if interrupted && written == 0 {
+	if interrupted && written == 0 && writeCountTrusted {
 		return err // nothing reached the pipe
 	}
 

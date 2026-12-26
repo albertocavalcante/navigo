@@ -1,5 +1,3 @@
-//go:build !windows
-
 package launcher
 
 import (
@@ -20,7 +18,7 @@ import (
 )
 
 // pipeHelperCommandContext runs the test binary as a browser speaking CDP over
-// descriptors 3 and 4; see serveHelperPipe for the modes.
+// its pipe; see serveHelperPipe for the modes.
 func pipeHelperCommandContext(mode string) func(context.Context, string, ...string) *exec.Cmd {
 	return func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		cmd := helperCommandContext(ctx, name, args...)
@@ -173,22 +171,6 @@ func TestLocalPipeStartupFailures(t *testing.T) {
 	}
 }
 
-func TestLocalPipeRefusesACommandWithExtraFiles(t *testing.T) {
-	local := Local{CommandContext: func(ctx context.Context, name string, args ...string) *exec.Cmd {
-		cmd := pipeHelperCommandContext("serve")(ctx, name, args...)
-		cmd.ExtraFiles = []*os.File{os.Stderr}
-		return cmd
-	}}
-	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], Pipe: true})
-	if err == nil {
-		_ = process.Close()
-		t.Fatal("Launch() error = nil")
-	}
-	if !strings.Contains(err.Error(), "descriptors 3 and 4") {
-		t.Errorf("Launch() error = %v", err)
-	}
-}
-
 func TestPortLaunchHasNoTransport(t *testing.T) {
 	local := Local{CommandContext: helperCommandContext, PollInterval: time.Millisecond}
 	process, err := local.Launch(t.Context(), Options{ExecutablePath: os.Args[0], StartupTimeout: time.Second})
@@ -215,7 +197,7 @@ func TestLaunchArgsPipeReplacesThePort(t *testing.T) {
 
 // serveHelperPipe is the browser side of the pipe in the helper process.
 func serveHelperPipe(mode string) {
-	in, out := os.NewFile(3, "in"), os.NewFile(4, "out")
+	in, out := helperPipeFiles()
 	if mode == "exit" {
 		os.Exit(0)
 	}

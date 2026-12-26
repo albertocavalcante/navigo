@@ -969,9 +969,13 @@ browser, err := navigo.Connect("http://localhost:9222",
 `--remote-debugging-pipe` (the browser reads descriptor 3 and writes descriptor
 4), each ended by a NUL byte. `launcher.Options.Pipe` selects it. It is opt-in:
 the port remains the default because a pipe has no URL to share or reconnect to.
-One message is capped at 64 MiB, `Options.MaxMessageSize` changes that. Windows
-passes pipes as handles (`--remote-debugging-io-pipes`), which is not
-implemented.
+One message is capped at 64 MiB, `Options.MaxMessageSize` changes that.
+
+Windows has no descriptors 3 and 4. The browser inherits two handles and reads
+their values from `--remote-debugging-io-pipes`. Each pipe is a single-instance
+named pipe, because only our end may be overlapped (Go needs that for deadlines)
+while Chrome reads and writes its end synchronously. A cancelled write there can
+report 0 bytes after the peer received some, so every interrupted write is fatal.
 
 ### Message Size Handling
 
