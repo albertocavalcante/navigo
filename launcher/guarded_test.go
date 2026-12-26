@@ -27,7 +27,7 @@ func TestGuardedArgsMergesFeatures(t *testing.T) {
 	}
 	for _, want := range []string{
 		"--mute-audio", "--profile-directory=Default", "--enable-features=Other<Trial:a/b",
-		"--disable-features=BackgroundFetch,FedCm,Reporting,NetworkErrorLogging,WebPayments,Mine",
+		"--disable-features=BackgroundFetch,FedCm,Reporting,NetworkErrorLogging,WebPayments,WebRtcHideLocalIpsWithMdns,Mine",
 	} {
 		if !slices.Contains(args, want) {
 			t.Errorf("%q is not in %q", want, args)
@@ -42,6 +42,9 @@ func TestGuardedArgsRefusesConflicts(t *testing.T) {
 		"--enable-features=Other,FedCm", "--enable-features=Reporting:a/b", "--enable-blink-features=PaymentRequest",
 		"--profile-directory=Work", "-profile-directory=Work", " --Profile-Directory=Work", "-enable-features=FedCm",
 		"--guest", "--profile-email=a@example.com", "--",
+		"--proxy-server=example.com", "--no-proxy-server", "--proxy-auto-detect", "--proxy-pac-url=data:,", "--proxy-bypass-list=*",
+		"--host-resolver-rules=MAP * 127.0.0.1", "--host-rules=MAP * 127.0.0.1", "--webrtc-ip-handling-policy=default",
+		"--force-webrtc-ip-handling-policy=default", "--enable-features=WebRtcHideLocalIpsWithMdns",
 	} {
 		if _, err := guardedArgs([]string{arg}); err == nil {
 			t.Errorf("guardedArgs(%q) worked", arg)

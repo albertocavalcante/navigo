@@ -3,6 +3,7 @@ package navigo
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -87,11 +88,25 @@ func channelServer(t *testing.T) (server *httptest.Server, received func() []str
 	}
 }
 
-func channelArgs(server *httptest.Server) []string {
-	return []string{
-		"--ignore-certificate-errors", "--short-reporting-delay",
-		"--host-resolver-rules=MAP *.test " + server.Listener.Addr().String() + ", MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+// channelArgs has every host be the server. A guarded browser finds it by
+// guardFor instead.
+func channelArgs(server *httptest.Server, guarded bool) []string {
+	args := []string{"--ignore-certificate-errors", "--short-reporting-delay"}
+	if !guarded {
+		args = append(args, "unguarded", "--host-resolver-rules=MAP *.test "+server.Listener.Addr().String()+", MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
 	}
+
+	return args
+}
+
+func guardFor(ctx context.Context, t *testing.T, browser *Browser, server *httptest.Server, rule GuardRule) {
+	t.Helper()
+	if err := browser.Guard(ctx, rule, nil); err != nil {
+		t.Fatal(err)
+	}
+	browser.guard.gate.SetDial(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	})
 }
 
 const speculate = `document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules",
@@ -117,18 +132,12 @@ func TestGuardedBrowserHasNoHiddenSenders(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, guarded := range []bool{false, true} {
 				server, received := channelServer(t)
-				args := channelArgs(server)
-				if !guarded {
-					args = append(args, "unguarded")
-				}
-				ctx, _, browser := launchForGuard(t, launcher.Options{Args: args})
+				ctx, _, browser := launchForGuard(t, launcher.Options{Args: channelArgs(server, guarded)})
 				if guarded {
 					rule := func(_ context.Context, req GuardedRequest) bool {
 						return req.Method == http.MethodGet && !strings.Contains(req.URL, "/sink/") && !strings.HasSuffix(req.URL, "/preloaded")
 					}
-					if err := browser.Guard(ctx, rule, nil); err != nil {
-						t.Fatal(err)
-					}
+					guardFor(ctx, t, browser, server, rule)
 				}
 				page := openPage(ctx, t, browser, "https://a.test"+tt.page)
 				scriptCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -155,10 +164,10 @@ func TestGuardedBrowserHasNoEarlierServiceWorker(t *testing.T) {
 		t.Run(fmt.Sprintf("guarded=%t", guarded), func(t *testing.T) {
 			server, received := channelServer(t)
 			profile := t.TempDir()
-			options := func(extra ...string) launcher.Options {
-				return launcher.Options{UserDataDir: profile, Args: append(channelArgs(server), extra...)}
+			options := func(guarded bool) launcher.Options {
+				return launcher.Options{UserDataDir: profile, Args: channelArgs(server, guarded)}
 			}
-			ctx, proc, browser := launchForGuard(t, options("unguarded"))
+			ctx, proc, browser := launchForGuard(t, options(false))
 			page := openPage(ctx, t, browser, "https://a.test/page")
 			evaluate(ctx, t, page, `navigator.serviceWorker.register("/hostile.js").then(() => navigator.serviceWorker.ready).then(() => 1)`)
 			// The profile can also hold one that a frame of another site registered.
@@ -174,14 +183,10 @@ func TestGuardedBrowserHasNoEarlierServiceWorker(t *testing.T) {
 			}
 			before := len(received())
 
+			ctx, _, browser = launchForGuard(t, options(guarded))
 			if guarded {
-				ctx, _, browser = launchForGuard(t, options())
 				rule := func(_ context.Context, req GuardedRequest) bool { return strings.HasSuffix(req.URL, "/page") }
-				if err := browser.Guard(ctx, rule, nil); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				ctx, _, browser = launchForGuard(t, options("unguarded"))
+				guardFor(ctx, t, browser, server, rule)
 			}
 			page = openPage(ctx, t, browser, "https://a.test/page")
 			evaluate(ctx, t, page, `(async () => {
@@ -213,11 +218,9 @@ func TestGuardedBrowserUsesPreparedProfile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profile, "Local State"), []byte(state), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, _, browser := launchForGuard(t, launcher.Options{UserDataDir: profile, Args: channelArgs(server)})
+	ctx, _, browser := launchForGuard(t, launcher.Options{UserDataDir: profile, Args: channelArgs(server, true)})
 	rule := func(_ context.Context, req GuardedRequest) bool { return strings.HasSuffix(req.URL, "/page") }
-	if err := browser.Guard(ctx, rule, nil); err != nil {
-		t.Fatal(err)
-	}
+	guardFor(ctx, t, browser, server, rule)
 	page := openPage(ctx, t, browser, "https://a.test/page")
 	evaluate(ctx, t, page, speculate)
 	time.Sleep(3 * time.Second)

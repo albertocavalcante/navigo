@@ -20,6 +20,7 @@ import (
 
 	"github.com/albertocavalcante/navigo/cdp"
 	cdpbrowser "github.com/albertocavalcante/navigo/cdp/proto/browser"
+	"github.com/albertocavalcante/navigo/internal/egress"
 	"github.com/albertocavalcante/navigo/internal/pipe"
 	"github.com/albertocavalcante/navigo/internal/ws"
 )
@@ -64,6 +65,11 @@ type Options struct {
 	// workers are removed, also those of extensions. The profile must not be in
 	// use or contain links in place of what is changed. It cannot be combined
 	// with Pipe, which takes only one connection.
+	//
+	// Web traffic then goes only through this program, which lets nothing out
+	// before Browser.Guard, called in the same program. It makes the connections
+	// itself: the proxy of the system is not used, and Args cannot name a proxy
+	// or say how host names are resolved.
 	Guarded        bool
 	Args           []string
 	StartupTimeout time.Duration
@@ -90,7 +96,9 @@ type Process struct {
 	cmd       *exec.Cmd
 	remoteURL string
 	// pipe is set only for a browser launched with Options.Pipe.
-	pipe        *pipe.Conn
+	pipe *pipe.Conn
+	// gate is set only for a browser launched with Options.Guarded.
+	gate        *egress.Gate
 	userDataDir string
 	temporary   bool
 
@@ -154,6 +162,9 @@ func (p *Process) reap() error {
 	p.waitOnce.Do(func() {
 		p.waitErr = p.cmd.Wait()
 		p.exitedAt = time.Now()
+		if p.gate != nil {
+			p.gate.Close()
+		}
 		close(p.exited)
 	})
 	return p.waitErr
@@ -169,6 +180,10 @@ func (p *Process) Close() error {
 		// An exited browser has nothing to ask or kill, and its profile may
 		// by now belong to another one.
 		if !p.hasExited() {
+			if p.gate != nil {
+				// A browser that is interrupted can let go of requests.
+				p.gate.Close()
+			}
 			if err := p.requestExit(); err != nil {
 				closeErr = err
 			}
@@ -301,7 +316,11 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 	if err != nil {
 		return nil, err
 	}
+	var gate *egress.Gate
 	cleanup := func() {
+		if gate != nil {
+			gate.Close()
+		}
 		if temporary {
 			_ = os.RemoveAll(profileDir)
 		}
@@ -317,6 +336,12 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 			cleanup()
 			return nil, guardErr
 		}
+		gate, err = egress.Open()
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("start browser process: %w", err)
+		}
+		opts.Args = append(opts.Args, gate.Switches()...)
 	}
 
 	args := launchArgs(profileDir, opts)
@@ -350,7 +375,7 @@ func (l Local) Launch(ctx context.Context, opts Options) (*Process, error) {
 		return nil, fmt.Errorf("start browser process: %w", startErr)
 	}
 
-	process := &Process{cmd: cmd, pipe: conn, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{}), earlierEndpoint: earlierEndpoint}
+	process := &Process{cmd: cmd, pipe: conn, gate: gate, userDataDir: profileDir, temporary: temporary, exited: make(chan struct{}), earlierEndpoint: earlierEndpoint}
 	// Notice an exit even when nobody is waiting, so Close knows about it. The
 	// profile stays until startup ends: a wrapper may exit before its browser.
 	go func() { _ = process.reap() }()

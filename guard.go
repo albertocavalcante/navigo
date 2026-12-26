@@ -20,6 +20,7 @@ import (
 	cdpfetch "github.com/albertocavalcante/navigo/cdp/proto/fetch"
 	cdpruntime "github.com/albertocavalcante/navigo/cdp/proto/runtime"
 	cdptarget "github.com/albertocavalcante/navigo/cdp/proto/target"
+	"github.com/albertocavalcante/navigo/internal/egress"
 	"github.com/albertocavalcante/navigo/launcher"
 )
 
@@ -59,10 +60,25 @@ var (
 	errGuardRuleTimeout   = errors.New("the rule took too long")
 	errGuardServiceWorker = errors.New("a guarded browser installs no service workers")
 	errGuardTooLarge      = errors.New("the request is too large to be held")
+	errGuardWebSocket     = errors.New("a guarded browser opens no WebSockets")
 )
 
 //go:embed guard.js
 var guardScript string
+
+// guardFindAddresses has WebRTC list the addresses that it could send from.
+const guardFindAddresses = `new Promise((done, fail) => {
+	if (!globalThis.RTCPeerConnection) return done("");
+	const peer = new RTCPeerConnection();
+	const found = [];
+	peer.onicecandidate = ({ candidate }) => {
+		if (candidate) return found.push(candidate.candidate);
+		peer.close();
+		done(found.join(""));
+	};
+	peer.createDataChannel("");
+	peer.createOffer().then((offer) => peer.setLocalDescription(offer)).catch(fail);
+})`
 
 // GuardRule decides about one request: true lets it leave the browser. It must
 // be safe for concurrent use.
@@ -92,6 +108,10 @@ type guard struct {
 	conn  *cdp.Conn
 	ended chan struct{} // closed when conn is
 
+	gate      *egress.Gate
+	gateCheck chan struct{} // gets a value when checkGate's WebSocket arrives
+	checkHost string
+
 	contextID cdptarget.BrowserContextID
 	targetID  cdptarget.TargetID
 	canaryID  cdptarget.TargetID
@@ -114,9 +134,21 @@ type guard struct {
 // fetchLater) and for each redirect. URLs that stay inside the browser, such as
 // blob:, may be asked about too.
 //
-// It is not a sandbox. Chrome sends some requests, listed below, without
-// offering them to anyone. Where nothing at all may leave, limit the network
-// access of the browser process as well, for example with a firewall.
+// Other web traffic is held to the servers that rule has allowed. The browser is
+// set to connect only through this program, which connects to a server, that is a
+// scheme, host and port, once rule has allowed a request to it, and refuses all
+// else. So WebSocket, WebTransport and WebRTC do not work, not even to
+// an allowed server, and this program looks up all host names. Within TLS only the
+// server is known, not the request; see below for what that leaves.
+//
+// The proxy asks for no password, so another program on this machine that finds
+// its port can also reach the allowed servers through it. A connection to an
+// allowed server that stops reading during an upload is held until that server
+// or the browser ends.
+//
+// It is not a sandbox: it relies on Chrome to follow its command line. Where
+// nothing at all may leave, limit the network access of the browser process as
+// well, for example with a firewall. It needs only the loopback interface.
 //
 // The browser must be started with [launcher.Options.Guarded], which turns off
 // background fetch, FedCM, payment requests, speculative loading, HTTP/2 (for its
@@ -124,12 +156,13 @@ type guard struct {
 // requests cannot be stopped. For the same reason there are no service workers:
 // Guarded removes those in the profile, and none can be installed. The guard
 // opens a second connection to the browser, so it does not work with
-// [ConnectTransport].
+// [ConnectTransport], and Guard must be called in the program that launched it.
 //
 // stopped, if not nil, is called with every request that was stopped. The error
 // is nil if rule stopped it, and otherwise says why. Like rule, it may be called
 // concurrently. A panic in it is ignored. Once the guard is lost, what it stops
-// is no longer reported.
+// is no longer reported. Of a WebSocket only the server is known, so its URL has
+// the form "//host:port". Other refused connections are not reported.
 //
 // Call Guard before opening the first page. It closes blank and new tab pages,
 // and fails if a website is already open or has registered a service worker. If
@@ -146,13 +179,19 @@ type guard struct {
 // interrupted can let requests go. If the tab itself is lost, the browser is
 // made to crash, and [Browser.Wait] and [Browser.NewPage] return [ErrGuardLost].
 //
-// Known to leave without being asked about:
-//   - WebSocket, WebTransport and WebRTC, both connections and messages.
-//   - The GET for /.well-known/webauthn on a host that a page names as the
-//     relying party of a passkey.
+// Known to reach a server that rule has allowed, without being asked about:
+//   - The GET for /.well-known/webauthn, when a page names the host as the relying
+//     party of a passkey.
 //   - The rest of an interrupted download, from the URL that rule allowed.
-//   - DNS lookups and connections opened in advance, for hosts a page names.
-//   - Extensions, and Chrome's own traffic such as updates.
+//   - Connections opened in advance, extensions, and Chrome's own traffic.
+//
+// Not held to those servers is what does not go through a proxy: a search for
+// Cast and other devices in the local network, and what the system does for the
+// browser, such as checking a certificate or opening a link in another program.
+// The limit can be undone by an extension that changes the proxy or WebRTC
+// settings, and does not hold in a browser context that a CDP client creates with
+// a proxy of its own. Chrome does not learn the address of a server, so
+// it cannot tell one of the local network from others; rule has to.
 //
 // A request that rule allows leaves as it is, so data can still be in its URL.
 func (b *Browser) Guard(ctx context.Context, rule GuardRule, stopped func(GuardedRequest, error)) error {
@@ -184,12 +223,15 @@ func (b *Browser) Guard(ctx context.Context, rule GuardRule, stopped func(Guarde
 // startGuard closes the browser if it fails.
 func (b *Browser) startGuard(ctx context.Context, rule GuardRule, stopped func(GuardedRequest, error)) (*guard, error) {
 	for attempt := 1; ; attempt++ {
+		checkHost := strings.ToLower(rand.Text()) + ".navigo-guard.invalid"
 		g := &guard{
-			browser:  b,
-			rule:     rule,
-			stopped:  stopped,
-			ended:    make(chan struct{}),
-			checkURL: "http://" + strings.ToLower(rand.Text()) + ".navigo-guard.invalid/",
+			browser:   b,
+			rule:      rule,
+			stopped:   stopped,
+			ended:     make(chan struct{}),
+			gateCheck: make(chan struct{}, 1),
+			checkHost: checkHost,
+			checkURL:  "http://" + checkHost + "/",
 		}
 		err := g.start(ctx)
 		if err == nil && ctx.Err() != nil {
@@ -269,6 +311,10 @@ func (g *guard) start(ctx context.Context) error {
 	if !launcher.StartedGuarded(info.CommandLine) {
 		return errors.New("the browser was not started with launcher.Options.Guarded")
 	}
+	if g.gate = egress.Find(info.CommandLine); g.gate == nil {
+		return errors.New("the browser was not launched by this program, or what was launched has ended")
+	}
+	g.gate.OnRefusedSocket(g.refuseSocket)
 
 	// A browser context of its own keeps websites out of the tab's renderer
 	// process, where they could crash it. It must outlive this connection.
@@ -307,7 +353,11 @@ func (g *guard) start(ctx context.Context) error {
 		return err
 	}
 
-	return g.check(ctx)
+	if err = g.check(ctx); err != nil {
+		return err
+	}
+
+	return g.checkGate(ctx)
 }
 
 func (g *guard) connect(ctx context.Context) error {
@@ -602,6 +652,55 @@ func (g *guard) check(ctx context.Context) error {
 	return nil
 }
 
+// checkGate fails unless WebSockets come to the gate and WebRTC finds no address
+// to send from. A policy of the machine or an extension can overrule what the
+// browser was started with.
+func (g *guard) checkGate(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, guardCallTimeout)
+	defer cancel()
+
+	targetID, session, err := g.openBlank(ctx, "")
+	if err != nil {
+		return err
+	}
+	connect := `new Promise((done) => {
+		const socket = new WebSocket(` + strconv.Quote("ws://"+g.checkHost+"/") + `);
+		socket.onopen = socket.onerror = () => done(true);
+	})`
+	if _, err = g.evaluate(ctx, session, connect); err != nil {
+		return fmt.Errorf("open test WebSocket: %w", err)
+	}
+	select {
+	case <-g.gateCheck:
+	default:
+		return errors.New("this browser does not use the guard's proxy")
+	}
+
+	found, err := g.evaluate(ctx, session, guardFindAddresses)
+	if err != nil {
+		return fmt.Errorf("try WebRTC: %w", err)
+	}
+	if found != "" {
+		return errors.New("this browser does not keep WebRTC to the guard's proxy")
+	}
+	if _, err = cdptarget.CloseTarget(targetID).Do(ctx, g.conn.RootSession()); err != nil {
+		return fmt.Errorf("close test page: %w", err)
+	}
+
+	return nil
+}
+
+func (g *guard) refuseSocket(address string) {
+	if address == g.checkHost+":80" {
+		select {
+		case g.gateCheck <- struct{}{}:
+		default:
+		}
+		return
+	}
+	go g.report(GuardedRequest{URL: "//" + address, Method: "GET", ResourceType: "WebSocket", BodyIncomplete: true}, errGuardWebSocket)
+}
+
 // passCheck answers a test request, and reports whether it was one. Each that
 // sees it lets it on to the next, and the last stops it.
 func (g *guard) passCheck(url string, by *cdp.Session) (allow, isCheck bool) {
@@ -716,6 +815,11 @@ func (g *guard) judge(ctx context.Context, held heldRequest) {
 		reason = errGuardServiceWorker
 	default:
 		allow, reason = g.ask(ctx, req)
+	}
+	if allow {
+		if reason = g.gate.Allow(req.URL); reason != nil {
+			allow = false
+		}
 	}
 	err := g.settle(ctx, held.ID, allow)
 	if allow && err == nil {
@@ -875,6 +979,9 @@ func (g *guard) lose(cause error) {
 	g.broke = true
 	g.lostMu.Unlock()
 
+	if g.gate != nil {
+		g.gate.Close()
+	}
 	g.crash()
 }
 
